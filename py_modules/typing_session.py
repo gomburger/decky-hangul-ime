@@ -26,6 +26,16 @@ PHYSICAL_JAMO = {
     44: "ㅋ", 45: "ㅌ", 46: "ㅊ", 47: "ㅍ", 48: "ㅠ", 49: "ㅜ", 50: "ㅡ",
 }
 PHYSICAL_JAMO_SHIFTED = {16: "ㅃ", 17: "ㅉ", 18: "ㄸ", 19: "ㄲ", 20: "ㅆ", 24: "ㅒ", 25: "ㅖ"}
+# The letter on each of those keys, as a QWERTY keyboard has it, and the key of each.
+QWERTY_LETTERS = dict(zip(PHYSICAL_JAMO, "qwertyuiopasdfghjklzxcvbnm"))
+LETTER_CODES = {letter: code for code, letter in QWERTY_LETTERS.items()}
+
+
+def latin_letter(keysym):
+    """The letter a keysym types, if it is one of a to z, in either case."""
+    if keysym and (0x41 <= keysym <= 0x5A or 0x61 <= keysym <= 0x7A):
+        return chr(keysym)
+    return None
 
 
 class TypingSession:

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Package the plugin for Decky's "Install Plugin from ZIP File".
 
-Runs the tests, checks that dist/index.js parses in Steam's own engine when Steam
-is reachable, then writes decky-hangul-ime-<version>.zip, version from
+Runs the tests, the frontend's too where Node is installed, checks that
+dist/index.js is what src/ builds to, where the build tools are installed, and that
+it parses in Steam's own engine when Steam is reachable, then writes decky-hangul-ime-<version>.zip, version from
 package.json, to the folder above the project, and checks that every file in the
 zip matches its source. `build.py DIR` writes to DIR instead.
 """
@@ -11,6 +12,7 @@ import json
 import os
 import pathlib
 import shutil
+import tempfile
 import subprocess
 import sys
 import zipfile
@@ -35,6 +37,44 @@ def run_tests():
         sys.exit(result.stderr)
     ran = [line for line in result.stderr.splitlines() if line.startswith("Ran ")]
     print(f"tests: {ran[-1] if ran else 'no output'}, OK")
+
+
+def check_frontend_build():
+    """dist/index.js is committed, so that a release needs no Node: it has to be
+    what src/ builds to now. The build also type-checks src/ and stops on an error.
+    Needs Node and the tools from package-lock.json (npm ci)."""
+    node = shutil.which("node")
+    rollup = ROOT / "node_modules" / "rollup" / "dist" / "bin" / "rollup"
+    if not node or not rollup.exists():
+        print("frontend build check: skipped, " + ("no node" if not node else "no build tools (npm ci)"))
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        built = pathlib.Path(folder) / "index.js"
+        result = subprocess.run(
+            [node, str(rollup), "-c", "--file", str(built), "--silent"], cwd=ROOT, capture_output=True, text=True,
+        )
+        if result.returncode:
+            sys.exit(f"frontend build failed:\n{result.stdout}{result.stderr}")
+        if built.read_bytes() != (ROOT / "dist/index.js").read_bytes():
+            sys.exit("dist/index.js is not what src/ builds to: run npm run build")
+    print("frontend build check: dist/index.js is built from src/, OK")
+
+
+def run_js_tests():
+    """The frontend's tests under Node's own test runner: its pure functions from
+    src/, and the built file loading with stand-ins for Decky and Steam."""
+    node = shutil.which("node")
+    if not node:
+        print("js tests: skipped, no node")
+        return
+    result = subprocess.run(
+        [node, "--test", "--test-reporter=tap", "tests/js/"], cwd=ROOT, capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode:
+        sys.exit(result.stdout + result.stderr)
+    counts = dict(line[2:].split(" ", 1) for line in result.stdout.splitlines()
+                  if line.startswith(("# tests ", "# pass ")))
+    print(f"js tests: {counts.get('tests', '?')} run, {counts.get('pass', '?')} passed, OK")
 
 
 def check_script():
@@ -84,6 +124,8 @@ def check_zip(path, version):
 def main():
     version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     run_tests()
+    check_frontend_build()
+    run_js_tests()
     check_script()
     remove_caches()
     OUT.mkdir(exist_ok=True)

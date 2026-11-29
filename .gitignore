@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 *.zip
 *.log
+node_modules/

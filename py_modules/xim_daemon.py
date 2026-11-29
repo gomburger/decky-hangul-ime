@@ -24,12 +24,15 @@ import state_files
 from keymap_watch import KeymapWatch
 from paste_output import DEFAULT_GAP_SECONDS, PasteOutput, Paster
 from state_files import state_path
+from state_watch import StateWatch
 from steam_focus import SteamFocus
 from steam_typing import BACKSPACE_KEYSYM, SteamTyping, hangul_text
 from text_batch import BatchDisplay, TextBatch
 from text_overlay import TextOverlay
-from typing_session import BACKSPACE_CODE, OTHER_MODIFIERS, PHYSICAL_JAMO, TypingSession
-from xim_server import TOGGLE_KEYS, XimServer
+from typing_session import (
+    BACKSPACE_CODE, LETTER_CODES, OTHER_MODIFIERS, PHYSICAL_JAMO, TypingSession, latin_letter,
+)
+from xim_server import SHIFT_MASK, TOGGLE_KEYS, XimServer
 
 SERVER_NAME = "hangulbridge"
 EVDEV_TO_X11_KEYCODE = 8
@@ -38,7 +41,14 @@ CONTROL_MASK = 0x04
 MOD1_MASK = 0x08
 # Shift, Control, Alt, Caps Lock and Super, which never become text.
 MODIFIER_CODES = frozenset((29, 42, 54, 56, 58, 97, 100, 125, 126))
+# The plugin's files are read as they change, told by a StateWatch; with none, they
+# are all read again this often.
 STATE_CHECK_SECONDS = 0.25
+# Nothing tells when the plugin is gone, so that is looked at this often all the same.
+PARENT_CHECK_SECONDS = 1.0
+# The plugin writes a game's files one after another as its focus changes: once one
+# has changed, a moment for the rest, so they are taken together.
+STATE_SETTLE_SECONDS = 0.02
 # Long enough for the game to take Backspace in before the text after it, which
 # takes a frame, and for games that read keys once a frame to see it at all.
 BACKSPACE_HOLD_SECONDS = 0.05
@@ -93,6 +103,27 @@ def read_flag(path):
             return flag.read().strip() == "1"
     except OSError:
         return False
+
+
+def steam_keyboard_key(keycode, keysym):
+    """Whether the key map carries what the Steam keyboard types: Hangul, or a letter
+    on a key other than its own. Once the Steam keyboard has typed Hangul of its
+    own, its map stays its own while typing goes on, and the letters the plugin
+    sends go out on spare keys in turn, the number row, then the letter rows."""
+    if hangul_text(keysym) is not None:
+        return True
+    # A capital is noted on its own key too: a keyboard's own map has it only shifted.
+    letter = latin_letter(keysym)
+    return letter is not None and (letter.isupper() or LETTER_CODES[letter] != keycode - EVDEV_TO_X11_KEYCODE)
+
+
+def letter_key(code, state, letter):
+    """A letter the Steam keyboard put on a spare key, as the key of that letter: it
+    is composed by the letter it is, not the key it came on, and a capital with
+    Shift."""
+    if letter is None:
+        return code, state
+    return LETTER_CODES[letter.lower()], (state | SHIFT_MASK) if letter.isupper() else state
 
 
 class Timer:
@@ -330,7 +361,7 @@ class Daemon:
             self.paste_output = PasteOutput(self.server, self.timers, self.paster, lambda: self.forwarding)
             self.paste_output.on_idle = self._update_forwarding
         try:
-            self.keymap = KeymapWatch(display, lambda keysym: hangul_text(keysym) is not None)
+            self.keymap = KeymapWatch(display, steam_keyboard_key)
         except OSError:
             self.keymap = None  # keys are read as the map is when they come in
         self.session = TypingSession(self.output, self.timers)
@@ -389,6 +420,13 @@ class Daemon:
         self.used_codes = set()
         self.pressed_in_game = set()
         self.parent = os.getppid()
+        try:
+            self.state_watch = StateWatch(RUNTIME_DIR, display)
+        except OSError:
+            self.state_watch = None  # the files are read on a timer
+        self.changed_files = set()  # names of the plugin's files changed, not read yet
+        self.settle_timer = None
+        self.next_check = 0.0
         self.last_key = None
         self.focus = None
         if STEAM_DISPLAY:
@@ -492,8 +530,6 @@ class Daemon:
             self.virtual_active = virtual
             self._steam_typing_changed()
         self._set_paste(read_flag(self.paste_file))
-        if self.overlay:
-            self.overlay.discard_events()
         self.paste_batch = read_flag(self.paste_batch_file)
         self.batch_row_missing = read_flag(self.batch_row_missing_file)
         self._update_batch()
@@ -663,9 +699,8 @@ class Daemon:
             return False
         keysym = None
         if self.steam_typing:
-            keysym = self.server.lookup_keysym(keycode, state)
-            if self.keymap:
-                keysym = self.keymap.take(keycode, keysym)
+            noted = self.keymap.take_note(keycode) if self.keymap else None
+            keysym = noted or self.server.lookup_keysym(keycode, state)
             text = hangul_text(keysym)
             if text:
                 self._note_steam_path(state_files.STEAM_PATH_READBACK)
@@ -674,6 +709,9 @@ class Daemon:
             if keysym == BACKSPACE_KEYSYM and self.steam.on_backspace():
                 return True
             self.steam.finish()
+            # Only a noted letter: a physical keyboard's own map, as a layout other
+            # than QWERTY, is left as it is.
+            code, state = letter_key(code, state, latin_letter(noted))
         if self.batching and self._batch_key(keycode, code, state, keysym):
             return True
         if self.hangul_mode and self.session.physical_key(code, state):
@@ -813,39 +851,69 @@ class Daemon:
     def run(self):
         """Serve until the plugin that started this is gone. A server left behind
         would hold the toggle keys and leave games talking to the wrong one."""
-        next_check = 0.0
-        while True:
-            now = time.monotonic()
-            if now >= next_check:
-                if os.getppid() != self.parent:
-                    return
+        while self._step():
+            pass
+
+    def _step(self):
+        """One turn of the loop, False once the plugin is gone. The plugin's files
+        are all read on the first turn, written before the watch on them began;
+        after that, as they change, or with no watch, on every check."""
+        now = time.monotonic()
+        if now >= self.next_check:
+            if os.getppid() != self.parent:
+                return False
+            if self.overlay:
+                self.overlay.discard_events()
+            if self.state_watch is None or self.next_check == 0.0:
                 self._check_state()
                 self._check_mode_request()
-                next_check = now + STATE_CHECK_SECONDS
-            wait = STATE_CHECK_SECONDS
-            due = self.timers.seconds_until_next()
-            if due is not None:
-                wait = min(wait, due)
-            if self.keymap:
-                # A change of key map has to be read at once, while the Steam
-                # keyboard's map is still in place.
-                self.keymap.process_events()
-                if self.keymap.queued():
-                    wait = 0
-            sources = [self.server.fileno()] + ([self.focus.fileno()] if self.focus else [])
-            if self.paster:
-                sources.append(self.paster.fileno())
-            if self.keymap:
-                sources.append(self.keymap.fileno())
-            select.select(sources, [], [], wait)
-            self.server.process_events()
-            if self.paster:
-                self.paster.process_events()
-            if self.keymap:
-                self.keymap.process_events()
-            if self.focus and self.focus.process_events():
-                self._steam_typing_changed()
-            self.timers.run_due()
+            self.next_check = now + (STATE_CHECK_SECONDS if self.state_watch is None else PARENT_CHECK_SECONDS)
+        wait = max(0.0, self.next_check - time.monotonic())
+        due = self.timers.seconds_until_next()
+        if due is not None:
+            wait = min(wait, due)
+        if self.keymap:
+            # A change of key map has to be read at once, while the Steam
+            # keyboard's map is still in place.
+            self.keymap.process_events()
+            if self.keymap.queued():
+                wait = 0
+        sources = [self.server.fileno()] + ([self.focus.fileno()] if self.focus else [])
+        if self.paster:
+            sources.append(self.paster.fileno())
+        if self.keymap:
+            sources.append(self.keymap.fileno())
+        if self.state_watch:
+            sources.append(self.state_watch.fileno())
+        readable = select.select(sources, [], [], wait)[0]
+        self.server.process_events()
+        if self.paster:
+            self.paster.process_events()
+        if self.keymap:
+            self.keymap.process_events()
+        if self.focus and self.focus.process_events():
+            self._steam_typing_changed()
+        if self.state_watch and self.state_watch.fileno() in readable:
+            self._files_changed(self.state_watch.read_changes())
+        self.timers.run_due()
+        return True
+
+    def _files_changed(self, names):
+        if not names:
+            return
+        self.changed_files |= names
+        if self.settle_timer is None:
+            self.settle_timer = self.timers.call_later(STATE_SETTLE_SECONDS, self._read_changed_files)
+
+    def _read_changed_files(self):
+        """Read what the plugin changed: the game's options first, as a mode asked
+        for counts only in a game using physical keys."""
+        self.settle_timer = None
+        names, self.changed_files = self.changed_files, set()
+        if names - {state_files.MODE_REQUEST}:
+            self._check_state()
+        if state_files.MODE_REQUEST in names:
+            self._check_mode_request()
 
     def close(self):
         self.server.close()
@@ -860,6 +928,8 @@ class Daemon:
             self.overlay.close()
         if self.keymap:
             self.keymap.close()
+        if self.state_watch:
+            self.state_watch.close()
         for path in (self.mode_file, self.mode_request_file):
             if os.path.exists(path):
                 os.unlink(path)

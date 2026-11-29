@@ -1,0 +1,77 @@
+// The plugin as Decky loads it: what starts and stops with it, and the account
+// reporting that has to happen once.
+import { claimGames, manifest, notifyChange, setAccount } from "./backend";
+import { followBatchText } from "./batch-row";
+import { BATCH_TEXT_POLL_MS, KEYBOARD_MODE_POLL_MS, followKeyboardMode, hideHangul, keyboards, restoreHostToggleKeys, unpatchKeyboardClasses, unwatchKeyboards } from "./keyboard";
+import { convenienceTimer, loadConvenienceSettings, patchKeyboards, removeKeyboardOpacity } from "./opacity";
+import { ACCOUNT_RETRY_MS, App, FIRST_SHORTCUT_APP_ID, XIM_OPTION_SET, h, isLoggedInSteamId, removePickerStyle } from "./panel";
+import { followSteamEvents, readLaunchOptions, resetKeyboardClasses, restoreKeyboards, unwatchKeyboardShown } from "./steam-internals";
+
+let accountReporting = false;
+let accountTimer: any = null;  // a timer handle, or null before it starts
+
+// Tell the backend whose games to use. Changing account restarts Steam and this
+// plugin with it, so this is needed only until it has worked once. The older shared list goes by launch options,
+// which each account keeps for itself: a game with the option is that account's.
+async function reportAccount() {
+    const account = window.App?.m_CurrentUser?.strSteamID;
+    if (!isLoggedInSteamId(account) || accountReporting) return;
+    accountReporting = true;
+    try {
+        const unclaimed = await setAccount(account);
+        const options = await Promise.all(unclaimed.map(
+            (app) => readLaunchOptions(Number(app), Number(app) >= FIRST_SHORTCUT_APP_ID)));
+        const claimed = unclaimed.filter((_, index) => XIM_OPTION_SET.test(options[index]));
+        if (claimed.length) await claimGames(claimed);
+        clearInterval(accountTimer);
+    }
+    catch {
+        accountReporting = false;  // the timer tries again
+    }
+}
+
+function restoreKeyboardLook() {
+    unwatchKeyboards();
+    hideHangul();
+    restoreHostToggleKeys();
+    unpatchKeyboardClasses();
+    for (const keyboard of keyboards) keyboard.forceUpdate?.();
+    keyboards.clear();
+}
+
+var index = DFL.definePlugin(() => {
+    resetKeyboardClasses();
+    loadConvenienceSettings();
+    const stopSteamEvents = followSteamEvents();
+    // Loaded again, as after Steam restarts: the backend may be waiting for a wake.
+    notifyChange().catch(() => {});
+    patchKeyboards();
+    const timer = setInterval(patchKeyboards, 3000);
+    const keyboardTimer = setInterval(followKeyboardMode, KEYBOARD_MODE_POLL_MS);
+    const batchTextTimer = setInterval(followBatchText, BATCH_TEXT_POLL_MS);
+    accountTimer = setInterval(reportAccount, ACCOUNT_RETRY_MS);
+    reportAccount();
+    return {
+        name: manifest.name,
+        // Same element Decky draws when there is no titleView, so the title sits next to
+        // the back button without a second Title class (its padding and shadow) inside.
+        titleView: h("div", { style: { flex: 0.9 } }, "한글 IME"),
+        content: h(App, null),
+        icon: h("span", { style: { fontWeight: "bold" } }, "한"),
+        onDismount() {
+            stopSteamEvents();
+            removePickerStyle();
+            clearTimeout(convenienceTimer);
+            clearInterval(timer);
+            clearInterval(keyboardTimer);
+            unwatchKeyboardShown();
+            clearInterval(batchTextTimer);
+            clearInterval(accountTimer);
+            restoreKeyboardLook();
+            restoreKeyboards();
+            removeKeyboardOpacity();
+        },
+    };
+});
+
+export { index as default };

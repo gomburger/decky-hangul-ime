@@ -53,7 +53,9 @@ NOTICE_FOLLOW_SECONDS = 15.0
 FOCUS_PROPERTIES = ("GAMESCOPE_FOCUSED_APP", "GAMESCOPE_FOCUSED_WINDOW")
 # How soon after the pause is turned off its input servers start: a few polls.
 RESUME_START_SECONDS = 10.0
-MODE_REQUEST_WAIT_SECONDS = 0.3  # the daemon checks for a request every 0.25 s
+# The daemon takes a request as it is written, or within 0.25 s where it cannot be
+# told of one and looks on a timer: the wait covers both.
+MODE_REQUEST_WAIT_SECONDS = 0.3
 # Waiting for the daemon to take a mode asked for: how often to look, and how long.
 MODE_POLL_SECONDS = 0.05
 MODE_SETTLE_SECONDS = 0.8
@@ -575,8 +577,12 @@ class Bridge:
         it needs."""
         if self.input_state.get((display, input_type)) == active:
             return
-        with open(input_state_path(display, input_type), "w", encoding="utf-8") as state:
+        # Renamed into place, so the daemon, which reads it as soon as it changes,
+        # never reads it half written.
+        name = input_state_path(display, input_type)
+        with open(f"{name}.tmp", "w", encoding="utf-8") as state:
             state.write(active if isinstance(active, str) else str(int(active)))
+        os.replace(f"{name}.tmp", name)
         self.input_state[(display, input_type)] = active
 
     def follow_remote_play(self, found=LOOK):
