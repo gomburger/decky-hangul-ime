@@ -1,4 +1,4 @@
-"""Telling a daemon when the plugin changes one of its files.
+"""Telling one side when the other changes one of its files.
 
 The plugin and a display's daemon talk through small files (see state_files). The
 daemon would otherwise read them all again a few times a second, waking all the
@@ -6,8 +6,13 @@ while a game runs; with inotify on their folder, it reads them only as one is
 written, renamed into place or removed. Only the files the plugin writes count:
 the daemon's own, and the plugin's others in the same folder, never wake it.
 
+The plugin watches the other way, for what the daemons write that the Steam
+keyboard shows (DAEMON_FILES), on every display at once, so that it tells the
+frontend as these change rather than being asked a few times a second.
+
 Linux's inotify is called through libc. Where it cannot be had, StateWatch raises
-OSError, and the daemon looks at the files on a timer as before.
+OSError, and the daemon looks at the files on a timer as before; the frontend
+asks on its own timer.
 """
 
 import ctypes
@@ -35,6 +40,10 @@ PLUGIN_FILES = state_files.GAME_OPTIONS + (
     state_files.BACKSPACE_HOLD_MS, state_files.PASTE_GAP_MS, state_files.WAKE_WAIT_MS,
     state_files.TOGGLE_KEYS, state_files.BATCH_ROW_MISSING, state_files.MODE_REQUEST,
 )
+# What a daemon writes that the Steam keyboard shows: the text held for its input
+# row, and whether physical keys type Hangul. The daemon renames the first into
+# place and removes it once empty, and writes the second where it is.
+DAEMON_FILES = (state_files.BATCH_TEXT, state_files.MODE)
 
 
 def _libc():
@@ -47,12 +56,18 @@ def _libc():
 
 
 class StateWatch:
-    """Watches one display's files from the plugin. read_changes tells which of
-    them changed since it was last asked, by their names in state_files."""
+    """Watches one display's files from the plugin, or with display None, the named
+    files of every display. read_changes tells which of them changed since it was
+    last asked, by their names in state_files."""
 
     def __init__(self, runtime_dir, display, names=PLUGIN_FILES):
-        self._names = {os.path.basename(state_files.state_path(runtime_dir, display, name)): name
-                       for name in names}
+        if display is None:
+            self._names = {name: name for name in names}
+            self._name_of = state_files.state_name
+        else:
+            self._names = {os.path.basename(state_files.state_path(runtime_dir, display, name)): name
+                           for name in names}
+            self._name_of = lambda file_name: file_name
         try:
             libc = _libc()
         except (OSError, AttributeError) as error:
@@ -88,8 +103,10 @@ class StateWatch:
                 offset += length
                 if mask & IN_Q_OVERFLOW:
                     changed.update(self._names.values())
-                elif name in self._names:
-                    changed.add(self._names[name])
+                else:
+                    known = self._names.get(self._name_of(name))
+                    if known:
+                        changed.add(known)
 
     def close(self):
         if self._fd >= 0:

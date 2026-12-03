@@ -42,5 +42,18 @@ MODE = "mode"
 MODE_REQUEST = "mode-request"
 
 
+# Each file is named for its display and what it holds: hangul-bridge-1.mode.
+PREFIX = "hangul-bridge-"
+
+
 def state_path(runtime_dir, display, name):
-    return os.path.join(runtime_dir, f"hangul-bridge-{display.lstrip(':')}.{name}")
+    return os.path.join(runtime_dir, f"{PREFIX}{display.lstrip(':')}.{name}")
+
+
+def state_name(file_name):
+    """Which of these files a file name is, whatever its display: its name here, or
+    None for a file that is not one of them."""
+    if not file_name.startswith(PREFIX):
+        return None
+    display, dot, name = file_name[len(PREFIX):].partition(".")
+    return name if dot and display.isdigit() else None

@@ -237,6 +237,7 @@ class XimServer:
         x.XCloseDisplay.argtypes = [void]
         x.XSetErrorHandler.argtypes = [X_ERROR_HANDLER]
         x.XSetErrorHandler.restype = void
+        x.XQueryKeymap.argtypes = [void, ctypes.c_char_p]
         x.XKeysymToKeycode.restype = ctypes.c_ubyte
         x.XKeysymToKeycode.argtypes = [void, ulong]
         x.XkbSetDetectableAutoRepeat.argtypes = [void, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
@@ -599,6 +600,21 @@ class XimServer:
                 )
             self._grabbed[keycode] = modifiers
         self._x.XFlush(self._display)
+
+    def check_toggle_keys_up(self):
+        """Let go of the toggle keys that X has up, though their release never came
+        here, and return whether one is still down. Some games answer a commit by
+        resetting their input context, and a toggle key let go just then has its
+        release go to the game: the next press would read as the key held down."""
+        if not self._toggle_down:
+            return False
+        keys = ctypes.create_string_buffer(32)
+        self._x.XQueryKeymap(self._display, keys)
+        for keycode in sorted(self._toggle_down):
+            if not keys.raw[keycode // 8] & (1 << keycode % 8):
+                self._toggle_down.discard(keycode)
+                self.on_toggle_released()
+        return bool(self._toggle_down)
 
     def ungrab_toggle_keys(self):
         for keycode in self._grabbed:

@@ -103,6 +103,38 @@ class ToggleKeyTest(unittest.TestCase):
         self.key(HANGUL)
         self.assertEqual(self.log, ["toggle", "released"])
 
+    def keys_down_in_x(self, *keycodes):
+        """X as asked for its keymap, with these keys down."""
+        def query_keymap(_display, keys):
+            for keycode in keycodes:
+                keys[keycode // 8] = keys[keycode // 8][0] | (1 << keycode % 8)
+            self.log.append("asked X")
+        self.server._x = type("X", (), {"XQueryKeymap": staticmethod(query_keymap)})()
+        self.server._display = None
+
+    def test_a_release_that_went_elsewhere_is_seen_from_the_keymap(self):
+        self.key(HANGUL)  # its release goes to the game
+        self.keys_down_in_x()
+        self.assertFalse(self.server.check_toggle_keys_up())
+        self.server._last_toggle = -10.0
+        self.key(HANGUL)  # pressed again: not a repeat
+        self.assertEqual(self.log, ["toggle", "asked X", "released", "toggle"])
+
+    def test_a_toggle_key_held_down_stays_down(self):
+        self.key(HANGUL)
+        self.keys_down_in_x(HANGUL, LETTER)
+        self.assertTrue(self.server.check_toggle_keys_up())
+        self.server._last_toggle = -10.0
+        self.key(HANGUL)  # a repeat
+        self.assertEqual(self.log, ["toggle", "asked X"])
+
+    def test_x_is_not_asked_once_the_release_came(self):
+        self.keys_down_in_x()
+        self.key(HANGUL)
+        self.key(HANGUL, pressed=False)
+        self.assertFalse(self.server.check_toggle_keys_up())
+        self.assertEqual(self.log, ["toggle", "released"])
+
     def test_lock_keys_do_not_matter(self):
         self.key(SPACE, SHIFT | 0x12)
         self.assertEqual(self.log, ["toggle"])

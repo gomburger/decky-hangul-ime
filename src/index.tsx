@@ -1,11 +1,14 @@
 // The plugin as Decky loads it: what starts and stops with it, and the account
 // reporting that has to happen once.
-import { claimGames, manifest, notifyChange, setAccount } from "./backend";
-import { followBatchText } from "./batch-row";
-import { BATCH_TEXT_POLL_MS, KEYBOARD_MODE_POLL_MS, followKeyboardMode, hideHangul, keyboards, restoreHostToggleKeys, unpatchKeyboardClasses, unwatchKeyboards } from "./keyboard";
+import { definePlugin } from "@decky/api";
+import { BATCH_TEXT_EVENT, KEYBOARD_MODE_EVENT, claimGames, listen, notifyChange, setAccount } from "./backend";
+import type { KeyboardMode } from "./backend";
+import { batchTextTold, followBatchText, unwatchPages } from "./batch-row";
+import { BATCH_TEXT_POLL_MS, KEYBOARD_MODE_POLL_MS, followKeyboardMode, hideHangul, keyboardModeTold, keyboardShowing, keyboards, restoreHostToggleKeys, stopOpeningLooks, unpatchKeyboardClasses, unwatchKeyboards } from "./keyboard";
 import { convenienceTimer, loadConvenienceSettings, patchKeyboards, removeKeyboardOpacity } from "./opacity";
-import { ACCOUNT_RETRY_MS, App, FIRST_SHORTCUT_APP_ID, XIM_OPTION_SET, h, isLoggedInSteamId, removePickerStyle } from "./panel";
-import { followSteamEvents, readLaunchOptions, resetKeyboardClasses, restoreKeyboards, unwatchKeyboardShown } from "./steam-internals";
+import { ACCOUNT_RETRY_MS, App, FIRST_SHORTCUT_APP_ID, XIM_OPTION_SET, isLoggedInSteamId, removePickerStyle } from "./panel";
+import { h } from "./shared";
+import { followSteamEvents, onKeyboardShown, readLaunchOptions, resetKeyboardClasses, restoreKeyboards, unwatchKeyboardShown } from "./steam-internals";
 
 let accountReporting = false;
 let accountTimer: any = null;  // a timer handle, or null before it starts
@@ -39,20 +42,26 @@ function restoreKeyboardLook() {
     keyboards.clear();
 }
 
-var index = DFL.definePlugin(() => {
+export default definePlugin(() => {
     resetKeyboardClasses();
     loadConvenienceSettings();
     const stopSteamEvents = followSteamEvents();
     // Loaded again, as after Steam restarts: the backend may be waiting for a wake.
     notifyChange().catch(() => {});
+    onKeyboardShown(keyboardShowing);
     patchKeyboards();
     const timer = setInterval(patchKeyboards, 3000);
     const keyboardTimer = setInterval(followKeyboardMode, KEYBOARD_MODE_POLL_MS);
     const batchTextTimer = setInterval(followBatchText, BATCH_TEXT_POLL_MS);
+    const stopListening = [
+        listen<[KeyboardMode]>(KEYBOARD_MODE_EVENT, keyboardModeTold),
+        listen<[]>(BATCH_TEXT_EVENT, batchTextTold),
+    ];
     accountTimer = setInterval(reportAccount, ACCOUNT_RETRY_MS);
     reportAccount();
+    // As plugin.json has it: Decky's loader names the plugin from there all the same.
     return {
-        name: manifest.name,
+        name: "Hangul IME Bridge",
         // Same element Decky draws when there is no titleView, so the title sits next to
         // the back button without a second Title class (its padding and shadow) inside.
         titleView: h("div", { style: { flex: 0.9 } }, "한글 IME"),
@@ -65,7 +74,10 @@ var index = DFL.definePlugin(() => {
             clearInterval(timer);
             clearInterval(keyboardTimer);
             unwatchKeyboardShown();
+            stopOpeningLooks();
             clearInterval(batchTextTimer);
+            unwatchPages();
+            for (const stop of stopListening) stop();
             clearInterval(accountTimer);
             restoreKeyboardLook();
             restoreKeyboards();
@@ -74,4 +86,3 @@ var index = DFL.definePlugin(() => {
     };
 });
 
-export { index as default };

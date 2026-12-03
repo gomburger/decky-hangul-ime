@@ -1,6 +1,6 @@
-import { getKeyboardMode, setKeyboardHangul } from "./backend";
+import { eventsHeard, getKeyboardMode, setKeyboardHangul } from "./backend";
 import type { KeyboardMode } from "./backend";
-import { h } from "./panel";
+import { h } from "./shared";
 import { afterOneKey, keyboardModeDue, stillTyping, toggleOn, withoutCapsLock } from "./pure";
 import { keyboardShown, reactInstanceWithMethod, sendHostToggle, sendLetter, steamDocuments, typingIntoGame, watchKeyboardShown } from "./steam-internals";
 import type { SteamKeyboard } from "./steam-internals";
@@ -13,12 +13,18 @@ type SteamKey = any;
 type KeyboardStateUpdate = any;
 
 // What is kept for each keyboard: the layout it was last seen on, whether the globe
-// key is switching it, towards English, and whether it has no Korean layout.
+// key is switching it, towards English, how many globe keys that switch has typed,
+// the layout the last one was typed on and when, the switch's next look, and
+// whether it has no Korean layout.
 interface KeyboardState {
     layout: string | undefined;
     switching: boolean;
     noKorean: boolean;
     toEnglish?: boolean;
+    tries?: number;
+    pressedOn?: string;
+    pressedAt?: number;
+    nextLook?: ReturnType<typeof setTimeout>;
 }
 
 // The Steam keyboard, in a game that uses the bridge. Its Korean layout types each
@@ -35,18 +41,28 @@ interface KeyboardState {
 // overlay, get Steam's keyboard as it is.
 // Only what shows and which letter goes out change: if this stops working after a
 // Steam update, the keyboard goes on typing as Steam's own.
-// The keyboard is looked for every 500 ms, here alone. Its mode is asked for as
-// often only while it may be needed, with a game using the bridge in focus, or
-// Remote Play, or a keyboard open; otherwise every 5 s, and at once as a keyboard
-// opens, so that it never opens on a mode from before.
+// The keyboard is looked for every 500 ms, and every 30 ms for a moment as Steam
+// tells of one opening (keyboardShowing). The backend tells of each
+// change of its mode (keyboardModeTold); it is asked for all the same at once as a
+// keyboard opens, so that it never opens on a mode from before, and every 2 s while
+// it may be needed, with a game using the bridge in focus, or Remote Play, or a
+// keyboard open; otherwise every 30 s. With no events, as in Decky's API 1, or where
+// the backend says it cannot send them (toldOfChanges), it is asked for at each look
+// while it may be needed, and every 5 s otherwise.
 export const KEYBOARD_MODE_POLL_MS = 500;
+// How often the input row is set again (Steam empties it as the layout changes),
+// and its text asked for where the backend does not tell of a change.
 export const BATCH_TEXT_POLL_MS = 60;
 // Steam shows the row only with some text in it.
 export const EMPTY_INPUT_ROW = " ";
 export const GLOBE_KEY = "SwitchKeys_Layout";
 export const KOREAN_LAYOUT = "korean";
 export const LAYOUT_SWITCH_TRIES = 6;
-export const LAYOUT_SWITCH_STEP_MS = 150;
+// Switching the layout, how often it is looked at, and how long a globe key may
+// take to show before it is pressed again: pressed before it shows, it would go
+// one layout past.
+export const LAYOUT_SWITCH_STEP_MS = 30;
+export const LAYOUT_SHOW_MS = 150;
 // The letter at each key of the Korean layout, by the Linux key code it carries.
 export const KEYCODE_LETTERS: Record<number, string> = {
     16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i", 24: "o", 25: "p",
@@ -57,6 +73,13 @@ export const CAPS_LOCK_KEY = "CapsLock";
 export const EXTENDED_CHARS_ATTRIBUTE = "data-extended-chars";
 
 export let keyboardMode: KeyboardMode = { active: false, hangul: false, english_on_close: true };
+
+// Whether changes are told of, and asked for only now and then: only if this Decky
+// has events and the backend, as it last answered, sends them. Until it first
+// answers, and if its watch ends, everything is asked for on the timers.
+export function toldOfChanges() {
+    return eventsHeard() && keyboardMode.events === true;
+}
 
 export function setEnglishOnClose(enabled: boolean) {
     keyboardMode = { ...keyboardMode, english_on_close: enabled };
@@ -244,15 +267,27 @@ export function unpatchKeyboardClasses() {
 export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
     const state = keyboardState(keyboard);
     const own = patchedKeyboardClasses.get(Object.getPrototypeOf(keyboard));
-    if (state.switching || !own) return;
-    state.switching = true;
+    if (!own) return;
     state.toEnglish = !toKorean;
-    let tries = 0;
-    const step = () => {
-        if (showsKorean(keyboard) === toKorean) {
+    state.tries = 0;
+    if (state.switching) {
+        // Asked for again while switching: the switch on its way goes the new way,
+        // from now rather than its next look.
+        clearTimeout(state.nextLook);
+        step();
+        return;
+    }
+    state.switching = true;
+    state.pressedOn = undefined;
+    function step() {
+        state.nextLook = undefined;
+        const toKorean = !state.toEnglish;
+        const name = layoutName(keyboard);
+        const shown = name !== state.pressedOn || Date.now() - state.pressedAt! >= LAYOUT_SHOW_MS;
+        if (shown && showsKorean(keyboard) === toKorean) {
             state.switching = false;
             state.toEnglish = false;
-            state.layout = layoutName(keyboard);
+            state.layout = name;
             switchHangulMode(toKorean);
             return;
         }
@@ -264,7 +299,11 @@ export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
             releaseHeldKeys();
             return;
         }
-        if (tries >= LAYOUT_SWITCH_TRIES) {
+        if (!shown) {
+            state.nextLook = setTimeout(step, LAYOUT_SWITCH_STEP_MS);
+            return;
+        }
+        if (state.tries! >= LAYOUT_SWITCH_TRIES) {
             state.switching = false;
             state.toEnglish = false;
             releaseHeldKeys();
@@ -275,20 +314,30 @@ export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
             }
             return;
         }
-        tries += 1;
+        state.tries! += 1;
+        state.pressedOn = name;
+        state.pressedAt = Date.now();
         own.TypeKeyInternal.call(keyboard, { strKey: GLOBE_KEY });
-        setTimeout(step, LAYOUT_SWITCH_STEP_MS);
-    };
+        state.nextLook = setTimeout(step, LAYOUT_SWITCH_STEP_MS);
+    }
     step();
 }
 
 // In Remote Play the globe key also switches the host PC, by its Right Alt, sent
-// at once, so the keys typed after it reach the host in the new mode.
+// at once, so the keys typed after it reach the host in the new mode. The layout
+// switches once it is let go: a layout switching while it is held makes the host
+// switch more than once when pressed quickly (not when Right Alt goes alone).
 export function pressGlobe(keyboard: SteamKeyboard, own: OwnMethods) {
     const state = keyboardState(keyboard);
-    if (keyboardMode.remote) sendHostToggle();
-    if (hasManyLayouts(keyboard, own) && !state.noKorean) switchLayout(keyboard, !showsKorean(keyboard));
-    else switchHangulMode();
+    const switchHere = () => {
+        // Pressed again while switching, before the layout shows it: back the other
+        // way from where it is going, not from what shows.
+        const toKorean = state.switching ? state.toEnglish === true : !showsKorean(keyboard);
+        if (hasManyLayouts(keyboard, own) && !state.noKorean) switchLayout(keyboard, toKorean);
+        else switchHangulMode();
+    };
+    if (keyboardMode.remote) sendHostToggle().then(switchHere, switchHere);
+    else switchHere();
 }
 
 // The 가/A button in Remote Play: the panel is open over the stream, which then
@@ -336,8 +385,9 @@ export function hostToggleShowing(keyboard: SteamKeyboard) {
 // Caps Lock in Remote Play's Korean layout comes three ways: typed (a controller's
 // press, a touch alone), held with another key touched, and by the stick's click.
 // One switch per press, as React may run an update more than once and a touch can
-// come both as held and as typed.
-export const CAPS_PRESS_MS = 300;
+// come both as held and as typed: those come at once, while presses in a row come
+// 118ms apart and more (measured), so the window is short enough to let them all go.
+export const CAPS_PRESS_MS = 50;
 export let capsPressedAt = 0;
 
 export function pressCapsOnce() {
@@ -553,6 +603,19 @@ export function keyboardClosed() {
     if (keyboardMode.hangul) switchHangulMode(false);
 }
 
+// The mode chosen while the keyboard is closed, with the panel's button or a toggle
+// key: the keyboard opens in it, rather than in the one it closed in. Choosing it
+// twice may come back to where it was, and still counts.
+export function modeChosenWhileClosed() {
+    hangulBeforeClose = null;
+}
+
+// A mode told or asked for that is not the one the keyboard has: changed some other
+// way, as chosen. The switch on closing is not one: its own answer has its mode.
+function modeChangedElsewhere(next: KeyboardMode) {
+    if (next.hangul !== keyboardMode.hangul) modeChosenWhileClosed();
+}
+
 // Returns true if this takes care of the keyboard's layout as it opens.
 export function keyboardOpened(keyboard: SteamKeyboard) {
     const restore = hangulBeforeClose;
@@ -676,16 +739,74 @@ export function followKeyboardMode() {
     catch {
         /* as open */
     }
-    if (keyboardModeDue(shown, Boolean(keyboardMode.active), Date.now() - keyboardModeAskedAt)) askKeyboardMode();
+    const active = Boolean(keyboardMode.active);
+    const sinceAsked = Date.now() - keyboardModeAskedAt;
+    if (keyboardModeDue(shown, active, sinceAsked, toldOfChanges())) askKeyboardMode();
+    // Told of each change, the mode is asked for less often, but the keyboards are
+    // matched to it as often as when each look asked: an opening may show only a
+    // look or two after Steam tells of it, its layout not there yet. As then, not
+    // while a switch is on its way.
+    else if (keyboardModeDue(shown, active, sinceAsked) && hangulTarget === null) updateKeyboards();
+}
+
+// How many times the backend has told of the mode: an answer to an ask sent before
+// the last of them is older than what it told, as with the input row's text.
+export let modeTolds = 0;
+
+// The mode as the backend tells it changed. Not while a switch is on its way: its
+// answer has the mode then, as an ask sent before it would.
+export function keyboardModeTold(mode: KeyboardMode) {
+    modeTolds += 1;
+    if (hangulTarget !== null) return;
+    keyboardModeAskedAt = Date.now();  // as good as asked
+    modeChangedElsewhere(mode);
+    setKeyboardMode(mode);
+}
+
+// Steam tells of a keyboard opening before it shows its layout: until it is seen
+// open for the game, it is looked at often rather than at the next look, so that
+// it is matched to the mode, which is known already, a moment after it opens.
+export const OPENING_LOOK_MS = 30;
+export const OPENING_LOOKS = 20;
+export let openingLook: ReturnType<typeof setTimeout> | undefined;
+
+export function keyboardShowing() {
+    askKeyboardMode();
+    stopOpeningLooks();
+    let looks = 0;
+    const look = () => {
+        openingLook = undefined;
+        // As at each look, not while a switch is on its way.
+        if (hangulTarget === null) {
+            try {
+                findKeyboards();  // a keyboard may be made anew as it opens
+            }
+            catch {
+                /* the looks find it */
+            }
+            updateKeyboards();
+        }
+        looks += 1;
+        if (!keyboardOpenForGame && looks < OPENING_LOOKS) openingLook = setTimeout(look, OPENING_LOOK_MS);
+    };
+    look();
+}
+
+export function stopOpeningLooks() {
+    clearTimeout(openingLook);
+    openingLook = undefined;
 }
 
 export function askKeyboardMode() {
     if (hangulTarget !== null) return;
     keyboardModeAskedAt = Date.now();
     const sentAt = modeSwitches;
+    const toldAt = modeTolds;
     getKeyboardMode()
         .then((mode) => {
-            if (hangulTarget === null && sentAt === modeSwitches) setKeyboardMode(mode);
+            if (hangulTarget !== null || sentAt !== modeSwitches || toldAt !== modeTolds) return;
+            modeChangedElsewhere(mode);
+            setKeyboardMode(mode);
         })
         .catch(() => {});
 }

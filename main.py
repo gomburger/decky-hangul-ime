@@ -25,14 +25,19 @@ if os.path.join(PLUGIN_DIR, "py_modules") not in sys.path:
     sys.path.insert(0, os.path.join(PLUGIN_DIR, "py_modules"))
 
 from state_files import (  # noqa: E402
-    BACKSPACE_HOLD_MS, BATCH_ROW_MISSING, BATCH_TEXT, DIRECT, STEAM_PATH, GAME_OPTIONS, MODE, MODE_REQUEST, PASTE, PASTE_BATCH, PASTE_GAP_MS, PHYSICAL, TOGGLE_KEYS,
+    BACKSPACE_HOLD_MS, BATCH_ROW_MISSING, BATCH_TEXT, DIRECT, ENTER_COMMIT, ERASE_TEXT, STEAM_PATH, GAME_OPTIONS, IME_WAKE, MODE, MODE_REQUEST, PASTE, PASTE_BATCH, PASTE_GAP_MS, PHYSICAL, TOGGLE_KEYS,
     WAKE_WAIT_MS,
     VIRTUAL, state_path,
 )
 from key_watch import RawKeyWatch, RootPropertyWatch, display_lost, park_on_lost_display  # noqa: E402
+from state_watch import DAEMON_FILES, StateWatch  # noqa: E402
+
+try:
+    import decky  # Decky's own module, there only as Decky runs the plugin
+except ImportError:
+    decky = None
 
 SETTINGS_DIR = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp/hangul-ime-bridge")
-LOG_DIR = os.environ.get("DECKY_PLUGIN_LOG_DIR", SETTINGS_DIR)
 USER_HOME = os.environ.get("DECKY_USER_HOME", "/home/deck")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 DAEMON_SCRIPT = os.path.join(PLUGIN_DIR, "py_modules", "xim_daemon.py")
@@ -53,13 +58,19 @@ NOTICE_FOLLOW_SECONDS = 15.0
 FOCUS_PROPERTIES = ("GAMESCOPE_FOCUSED_APP", "GAMESCOPE_FOCUSED_WINDOW")
 # How soon after the pause is turned off its input servers start: a few polls.
 RESUME_START_SECONDS = 10.0
-# The daemon takes a request as it is written, or within 0.25 s where it cannot be
-# told of one and looks on a timer: the wait covers both.
-MODE_REQUEST_WAIT_SECONDS = 0.3
 # Waiting for the daemon to take a mode asked for: how often to look, and how long.
+# It takes a request as it is written, or within 0.25 s where it cannot be told of
+# one and looks on a timer: the wait covers both.
 MODE_POLL_SECONDS = 0.05
 MODE_SETTLE_SECONDS = 0.8
 XIM_MODIFIER = b"@im=hangulbridge"
+# Events for the frontend (backend.ts has the same names), each sent only as what it
+# tells of changes: the keyboard mode, as keyboard_mode() gives it, and that the text
+# held for the input row changed. That one carries no text: Decky's loader logs an
+# event it cannot deliver, arguments and all, so the frontend asks for the text as
+# before, and that answer is not logged.
+KEYBOARD_MODE_EVENT = "keyboard_mode"
+BATCH_TEXT_EVENT = "batch_text_changed"
 # How often to look again whether the focused game was started with the launch option.
 LINK_CHECK_SECONDS = 5.0
 # Remote Play: the keys that switch the host PC between Hangul and English, as
@@ -71,6 +82,10 @@ OWN_TOGGLE_SECONDS = 0.6
 WATCH_POLL_SECONDS = 0.5
 # An input server stopping sooner than this after its start counts as failing.
 DAEMON_QUICK_STOP_SECONDS = 10.0
+# The watch of the input servers' files is started again as the sync loop looks, but
+# not sooner than this after it last started: one that cannot run would otherwise be
+# tried at every look, and one that ends at once would wake the loop again and again.
+DAEMON_WATCH_RETRY_SECONDS = 30.0
 DAEMON_RETRY_MAX_SECONDS = 60
 DISPLAY_PROBE_SECONDS = 0.2
 # How long direct mode holds Backspace before typing what replaces the text.
@@ -95,18 +110,17 @@ MAX_WAKE_WAIT_MS = 1000
 TOGGLE_KEY_NAMES = ("hangul", "right_alt", "shift_space")
 # How the composition reaches a game: through the IME, typed as text, or pasted.
 SEND_METHODS = {"ime": (), "direct": (DIRECT,), "paste": (PASTE,)}
+# A game's options turned on and off one by one (set_game_input). A registered game
+# always uses both keyboards, and its send method is chosen as one (set_send_method).
+GAME_TOGGLES = (ERASE_TEXT, IME_WAKE, PASTE_BATCH, ENTER_COMMIT)
 DEFAULT_KEYBOARD_OPACITY = 100
 MIN_KEYBOARD_OPACITY = 30
 MAX_KEYBOARD_OPACITY = 100
 OWN_PROCESS = re.compile(r"^(\\\\\?\\)?(c:\\windows\\|.*\\compatibilitytools\.d\\)", re.IGNORECASE)
 EXE_NAME = re.compile(r"([^\\/]+?\.exe)(?:\s|$)", re.IGNORECASE)
 
-os.makedirs(LOG_DIR, exist_ok=True)
-logging.basicConfig(
-    filename=os.path.join(LOG_DIR, "hangul-ime-bridge.log"),
-    format="%(asctime)s %(levelname)s %(message)s",
-    level=logging.INFO,
-)
+# Logging is Decky's: its loader writes what reaches the root logger, this among it,
+# to a file of each load in DECKY_PLUGIN_LOG_DIR. Set up here, it would do nothing.
 log = logging.getLogger("hangul-ime-bridge")
 
 
@@ -135,8 +149,8 @@ def clamp_wake_wait(value):
 
 def new_game():
     return (
-        {key: False for key in GAME_OPTIONS} | {PASTE_BATCH: True} | GAME_SETTINGS
-        | {WAKE_WAIT_MS: DEFAULT_WAKE_WAIT_MS}
+        {key: False for key in GAME_OPTIONS} | {VIRTUAL: True, PHYSICAL: True, PASTE_BATCH: True}
+        | GAME_SETTINGS | {WAKE_WAIT_MS: DEFAULT_WAKE_WAIT_MS}
     )
 
 
@@ -349,8 +363,12 @@ def stop_leftover_daemons():
 
 
 def clean_game(game):
+    """A saved game as it is used now: both keyboards on, whatever an older version
+    saved, as they are no longer turned off one by one."""
     return {
         **{key: bool(game.get(key)) for key in GAME_OPTIONS},
+        VIRTUAL: True,
+        PHYSICAL: True,
         PASTE_BATCH: bool(game.get(PASTE_BATCH, True)),
         **{key: bool(game.get(key, default)) for key, default in GAME_SETTINGS.items()},
         WAKE_WAIT_MS: clamp_wake_wait(game.get(WAKE_WAIT_MS, DEFAULT_WAKE_WAIT_MS)),
@@ -392,6 +410,9 @@ class Bridge:
         self.focus = (None, None)
         self.focus_watch = None  # (display, thread, stop event)
         self.focus_watch_failed = None  # the display it last could not watch
+        self.daemon_watch = None  # (thread, stop event, ended event): the input servers' files
+        self.daemon_watch_tried_at = None  # when it was last started, or tried to be
+        self.daemon_watch_failed = False  # its last start failed, and said so in the log
         self.notice_until = 0.0  # looking every second until then, after a notice
         self.busy_at = time.monotonic()  # when a registered game last had focus
         self.loop = None
@@ -407,6 +428,10 @@ class Bridge:
         self.game_window = None
         self.active_game = None
         self.in_game = False
+        # The game using physical keys in focus, as last seen, and the one that lost
+        # focus in Hangul mode, to have it again as it comes back.
+        self.physical_game = None
+        self.hangul_game = None
         self.input_state = {}  # (display, input type) -> bool
         self.xim_servers = {}
         # An input server that keeps stopping is started again less and less often.
@@ -535,6 +560,7 @@ class Bridge:
             self.busy_at = time.monotonic()
         self.unlinked = self.in_game and self.game_unlinked(self.active_game)
         game = self.games.get(self.active_game, {}) if self.in_game and not self.unlinked else {}
+        hangul_again = self.follow_physical_focus(self.active_game if game.get(PHYSICAL) else None)
         for display in game_displays:
             for input_type in GAME_OPTIONS:
                 self.set_input_state(display, input_type, bool(game.get(input_type)))
@@ -543,6 +569,25 @@ class Bridge:
             self.set_input_state(display, PASTE_GAP_MS, self.paste_gap_ms)
             self.set_input_state(display, WAKE_WAIT_MS, game.get(WAKE_WAIT_MS, DEFAULT_WAKE_WAIT_MS))
             self.set_input_state(display, TOGGLE_KEYS, ",".join(self.toggle_keys))
+        if hangul_again:
+            # Read after the game's options, which the daemon reads first.
+            request_hangul_mode(True)
+
+    def follow_physical_focus(self, app):
+        """Keep Hangul mode for a game using physical keys that loses focus, as to the
+        Steam menu: the daemon turns it off then, and the composition with it, and
+        the game has it again as it comes back. Read before the daemon is told, and
+        forgotten once another such game has focus. Returns whether to ask for it."""
+        before, self.physical_game = self.physical_game, app
+        if app == before:
+            return False
+        if app is None:
+            # In Remote Play the mode is the host's, not the game's here.
+            self.hangul_game = before if self.remote_app is None and hangul_mode_on() else None
+            return False
+        again = app == self.hangul_game
+        self.hangul_game = None
+        return again
 
     def daemon_stopped(self, display, process, now):
         """Note an input server that stopped by itself, and when to start it again."""
@@ -687,6 +732,55 @@ class Bridge:
             self.key_watch[1].set()
             self.key_watch = None
 
+    def start_daemon_watch(self):
+        """Watch what the input servers write for the Steam keyboard, every display's,
+        and tell the frontend as it changes. The sync loop calls this at each look: a
+        watch that could not start, or ended, is started again, at most once in
+        DAEMON_WATCH_RETRY_SECONDS. Until it runs, the keyboard mode says events are
+        not to be counted on (events_sent), and the frontend asks on its timers."""
+        if self.daemon_watching():
+            return
+        now = time.monotonic()
+        if self.daemon_watch_tried_at is not None and now - self.daemon_watch_tried_at < DAEMON_WATCH_RETRY_SECONDS:
+            return
+        self.daemon_watch_tried_at = now
+        self.stop_daemon_watch()  # one that ended
+        try:
+            watch = StateWatch(runtime_dir(), None, DAEMON_FILES)
+        except OSError as error:
+            if not self.daemon_watch_failed:  # not again at each retry
+                log.warning("cannot watch the input servers' files: %s", error)
+            self.daemon_watch_failed = True
+            return
+        self.daemon_watch_failed = False
+        # Its thread is still alive as on_end runs: ended says it is done all the
+        # same, and the loop it wakes tells the frontend so.
+        ended = threading.Event()
+
+        def on_end():
+            ended.set()
+            self.wake()
+
+        def changes():
+            changed = watch.read_changes()
+            if MODE in changed:
+                publish_keyboard_mode()
+            if BATCH_TEXT in changed:
+                publish_batch_text()
+
+        self.daemon_watch = (*run_watch("daemon-watch", watch, changes, on_end=on_end), ended)
+
+    def daemon_watching(self):
+        if not self.daemon_watch:
+            return False
+        thread, _stop, ended = self.daemon_watch
+        return thread.is_alive() and not ended.is_set()
+
+    def stop_daemon_watch(self):
+        if self.daemon_watch:
+            self.daemon_watch[1].set()
+            self.daemon_watch = None
+
     def host_key_pressed(self, keycode):
         """A key that switches the host between Hangul and English, pressed on a
         physical keyboard: the Steam keyboard's layout follows. Right Alt the plugin
@@ -696,11 +790,13 @@ class Bridge:
         if time.monotonic() - self.own_toggle_at < OWN_TOGGLE_SECONDS:
             return
         self.remote_hangul = not self.remote_hangul
+        publish_keyboard_mode()
 
     def stop_everything(self):
         self.game_window = None
         self.active_game = None
         self.in_game = False
+        self.physical_game = self.hangul_game = None
         self.input_state = {}
         for process in self.xim_servers.values():
             stop(process)
@@ -744,7 +840,10 @@ async def sync_loop():
     while True:
         bridge.wake_event.clear()  # a wake while syncing calls for another look
         try:
+            await asyncio.to_thread(bridge.start_daemon_watch)  # if not running
             await asyncio.to_thread(bridge.sync)
+            # The focus, the game's settings, a stream or the pause may have changed it.
+            await asyncio.to_thread(publish_keyboard_mode)
         except Exception:
             log.exception("sync failed")
         try:
@@ -904,6 +1003,26 @@ def request_hangul_mode(enabled):
         os.replace(f"{name}.tmp", name)
 
 
+def mode_request_taken():
+    """Whether a daemon takes a mode request now: only one with a game using
+    physical keys in focus does."""
+    return any(bridge.input_state.get((display, PHYSICAL)) for display in bridge.xim_servers)
+
+
+async def switch_hangul_mode(wanted):
+    """Ask for Hangul mode on or off, and return once the daemons have it, or have
+    had time to take it; at once where none would. On, it is on once one daemon has
+    it; off, once none has it on, as a daemon whose game has lost focus turns it
+    off by itself."""
+    request_hangul_mode(wanted)
+    if not mode_request_taken():
+        return
+    waited = 0.0
+    while await asyncio.to_thread(hangul_mode_on) != wanted and waited < MODE_SETTLE_SECONDS:
+        await asyncio.sleep(MODE_POLL_SECONDS)
+        waited += MODE_POLL_SECONDS
+
+
 def batch_text():
     """The text held for sending, for the Steam keyboard's input row."""
     for display in bridge.xim_servers:
@@ -932,7 +1051,8 @@ def keyboard_mode():
     if bridge.remote_app is not None:
         # The host PC composes: the Korean layout types letters, and the globe key
         # sends Right Alt. Whatever game is streamed, registered or not.
-        return {"active": True, "hangul": bridge.remote_hangul, "english_on_close": False, "batch": False, "remote": True}
+        return {"active": True, "hangul": bridge.remote_hangul, "english_on_close": False, "batch": False, "remote": True,
+                "events": events_sent()}
     linked = bridge.in_game and not bridge.unlinked and not bridge.paused
     game = bridge.games.get(bridge.active_game, {}) if linked else {}
     return {
@@ -940,7 +1060,62 @@ def keyboard_mode():
         "hangul": hangul_mode_on(),
         "english_on_close": bool(game.get(ENGLISH_ON_CLOSE)),
         "batch": bool(game.get(PASTE) and game.get(PASTE_BATCH)),
+        "events": events_sent(),
     }
+
+
+def events_sent():
+    """Whether the frontend is told of each change of the keyboard mode and the input
+    row's text: only with Decky's emit, on a running loop, and the input servers'
+    files watched. The frontend reads it with the mode, and where it is false asks
+    on its timers as often as with no events at all. A watch that ends makes it
+    false, and wakes the sync loop, which then sends the mode with it."""
+    loop = bridge.loop
+    return (getattr(decky, "emit", None) is not None and loop is not None and not loop.is_closed()
+            and bridge.daemon_watching())
+
+
+class FrontendEvents:
+    """Sends the frontend an event as what it tells of changes, and not again while
+    it stays the same. From any thread: Decky's emit runs on the event loop, so the
+    event is handed to it, and not waited for."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sent = {}  # event -> what it was last sent for
+
+    def send(self, event, value, *args):
+        emit = getattr(decky, "emit", None)
+        loop = bridge.loop
+        if emit is None or loop is None or loop.is_closed():
+            return
+        with self.lock:
+            if event in self.sent and self.sent[event] == value:
+                return
+            self.sent[event] = value
+        future = asyncio.run_coroutine_threadsafe(emit(event, *args), loop)
+        future.add_done_callback(lambda done: self._done(event, value, done))
+
+    def _done(self, event, value, done):
+        if done.cancelled() or done.exception() is not None:
+            with self.lock:  # not sent: the next change sends it, even as the same
+                if event in self.sent and self.sent[event] == value:
+                    del self.sent[event]
+
+
+events = FrontendEvents()
+
+
+def publish_keyboard_mode():
+    """Tell the frontend the keyboard mode, if it changed. It reads the daemons'
+    files: from a thread, not the event loop."""
+    mode = keyboard_mode()
+    events.send(KEYBOARD_MODE_EVENT, mode, mode)
+
+
+def publish_batch_text():
+    """Tell the frontend the text held for the input row changed, not what it is."""
+    events.send(BATCH_TEXT_EVENT, batch_text())
 
 
 def current_state():
@@ -963,6 +1138,9 @@ def current_state():
         "toggle_keys": bridge.toggle_keys,
         "paused": bridge.paused,
         "hangul_mode": hangul_mode_on(),
+        # The panel's button can switch only what a daemon takes: in Remote Play
+        # the host, otherwise a game using physical keys in focus.
+        "mode_switchable": bridge.remote_app is not None or mode_request_taken(),
     }
 
 
@@ -984,6 +1162,7 @@ class Plugin:
     async def _unload(self):
         if sync_task:
             sync_task.cancel()
+        bridge.stop_daemon_watch()
         bridge.stop_key_watch()
         bridge.stop_focus_watch()
         await asyncio.to_thread(bridge.stop_everything)
@@ -1018,9 +1197,7 @@ class Plugin:
         require_account()
         app = str(app_id)
         if enabled:
-            game = bridge.games.get(app, new_game())
-            game[VIRTUAL] = game[PHYSICAL] = True
-            bridge.games[app] = game
+            bridge.games.setdefault(app, new_game())
         else:
             bridge.games.pop(app, None)
         bridge.option_changed_at[app] = seconds_since_boot()
@@ -1028,18 +1205,14 @@ class Plugin:
         return await asyncio.to_thread(current_state)
 
     async def set_game_input(self, app_id, input_type, enabled):
-        """Turn one option on or off for a game. A game with neither keyboard is
-        no longer registered, and its other options go with it."""
-        if input_type not in GAME_OPTIONS:
+        """Turn one of a registered game's options on or off (GAME_TOGGLES)."""
+        if input_type not in GAME_TOGGLES:
             raise ValueError(f"unknown option {input_type}")
         require_account()
-        app = str(app_id)
-        game = bridge.games.get(app, new_game())
+        game = bridge.games.get(str(app_id))
+        if game is None:
+            raise ValueError(f"game {app_id} is not registered")
         game[input_type] = bool(enabled)
-        if game["virtual"] or game["physical"]:
-            bridge.games[app] = game
-        else:
-            bridge.games.pop(app, None)
         bridge.save()
         return await asyncio.to_thread(current_state)
 
@@ -1138,15 +1311,17 @@ class Plugin:
         bridge.own_toggle_at = time.monotonic()
 
     async def set_hangul_mode(self, enabled):
+        """The panel's button: answered as soon as the daemon has the mode."""
         if bridge.remote_app is not None:
             bridge.remote_hangul = bool(enabled)  # the host is switched by the panel
+            await asyncio.to_thread(publish_keyboard_mode)
             return await asyncio.to_thread(current_state)
-        request_hangul_mode(bool(enabled))
-        await asyncio.sleep(MODE_REQUEST_WAIT_SECONDS)
+        await switch_hangul_mode(bool(enabled))
         return await asyncio.to_thread(current_state)
 
     async def get_batch_text(self):
-        """Asked for often, and only while text may be held for the input row."""
+        """Asked for as the frontend is told the text changed, or on its timer where it
+        is not told, and only while text may be held for the input row."""
         return await asyncio.to_thread(batch_text)
 
     async def set_batch_row_missing(self, missing):
@@ -1163,14 +1338,9 @@ class Plugin:
         wanted = bool(enabled)
         if bridge.remote_app is not None:
             bridge.remote_hangul = wanted
+            await asyncio.to_thread(publish_keyboard_mode)
             return keyboard_mode()
-        request_hangul_mode(wanted)
-        waited = 0.0
-        while waited < MODE_SETTLE_SECONDS:
-            await asyncio.sleep(MODE_POLL_SECONDS)
-            waited += MODE_POLL_SECONDS
-            if await asyncio.to_thread(hangul_mode_on) == wanted:
-                break
+        await switch_hangul_mode(wanted)
         return await asyncio.to_thread(keyboard_mode)
 
 

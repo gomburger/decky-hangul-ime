@@ -1,0 +1,932 @@
+// What the backend tells of, as src/ takes it: the keyboard mode, but not while a
+// switch is on its way, and the input row's text, asked for as told and set again
+// at each look. src/ runs here as it is (support/src-hooks.mjs), with a stand-in
+// for @decky/api, and a Steam keyboard made of the parts src/ reads.
+
+import "./support/src-hooks.mjs";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const anything = (base) => new Proxy(base, { get: (target, name) => target[name] ?? (() => null) });
+globalThis.window = globalThis;
+globalThis.document = { hasFocus: () => false, querySelector: () => null, getElementById: () => null };
+globalThis.DFL = anything({ findModule: () => null, findSP: () => null, Router: {} });
+globalThis.SP_REACT = anything({ createElement: (...parts) => parts });
+globalThis.SteamClient = new Proxy({}, { get: () => new Proxy({}, { get: () => () => ({ unregister() {} }) }) });
+
+const api = await import("./support/fake-decky-api.mjs");
+const keyboard = await import("../../src/keyboard.ts");
+const row = await import("../../src/batch-row.ts");
+const internals = await import("../../src/steam-internals.ts");
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+// As the backend answers while it can tell of each change (main.py events_sent).
+const mode = (fields) => ({ active: true, hangul: false, english_on_close: false, batch: false, events: true, ...fields });
+
+// A Steam keyboard open on the game, with its input row's state hook.
+function steamKeyboard() {
+    const manager = { IsShowingVirtualKeyboard: { Value: true }, m_ActiveElementProps: {}, KeyboardLocation: "bottom" };
+    const hook = {
+        memoizedState: { strText: "", nCursorPos: 0, bVisible: false },
+        next: null,
+        shown: [],  // each text set on it, in order
+        queue: { dispatch: (update) => { hook.memoizedState = { ...hook.memoizedState, ...update }; hook.shown.push(update.strText); } },
+    };
+    const page = { defaultView: { MutationObserver: class { observe() {} disconnect() {} }, innerHeight: 800 }, addEventListener() {} };
+    const root = {
+        isConnected: true, ownerDocument: page, querySelector: () => null, querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ top: 500, height: 300 }), getClientRects: () => [{}],
+    };
+    return {
+        props: { VirtualKeyboardManager: manager }, _reactInternals: { child: { memoizedState: hook } },
+        m_keyboardDiv: root, state: { layoutState: 0, toggleStates: {} }, manager, hook,
+    };
+}
+
+test("a mode the backend tells of is taken", () => {
+    keyboard.keyboardModeTold(mode({ hangul: true }));
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: true }));
+    assert.ok(Date.now() - keyboard.keyboardModeAskedAt < 1000);  // as good as asked
+});
+
+test("while a switch is on its way, its answer has the mode, not what is told meanwhile", async () => {
+    keyboard.keyboardModeTold(mode({ hangul: false }));
+    let answer;
+    api.answers.set_keyboard_hangul = () => new Promise((resolve) => { answer = resolve; });
+    const switching = keyboard.switchHangulMode(true);
+    assert.equal(keyboard.hangulTarget, true);
+    keyboard.keyboardModeTold(mode({ hangul: false, english_on_close: true }));  // from before the switch
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: false }));
+    answer(mode({ hangul: true }));
+    await switching;
+    assert.equal(keyboard.hangulTarget, null);
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: true }));
+    keyboard.keyboardModeTold(mode({ hangul: false }));  // and after it, taken again
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: false }));
+    delete api.answers.set_keyboard_hangul;
+});
+
+test("the input row's text is asked for as told, and set again at each look", async () => {
+    keyboard.keyboardModeTold(mode({ batch: true }));
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    let held = "가나";
+    api.answers.get_batch_text = () => Promise.resolve(held);
+    const asks = () => api.asked.filter((name) => name === "get_batch_text").length;
+    const before = asks();
+
+    row.followBatchText();  // not asked for yet
+    await settle();
+    assert.equal(asks(), before + 1);
+    assert.equal(steam.hook.memoizedState.strText, "가나");
+
+    // Steam empties the row as its layout changes: set again, without asking.
+    steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+    row.followBatchText();
+    await settle();
+    assert.equal(asks(), before + 1);
+    assert.equal(steam.hook.memoizedState.strText, "가나");
+
+    // Told it changed: asked for at once.
+    held = "가나다";
+    row.batchTextTold();
+    await settle();
+    assert.equal(asks(), before + 2);
+    assert.equal(steam.hook.memoizedState.strText, "가나다");
+
+    // Closed with an ask on its way, then open again: nothing from before shows
+    // until it is asked for anew, not even that answer.
+    let late;
+    api.answers.get_batch_text = () => new Promise((resolve) => { late = resolve; });
+    row.batchTextTold();
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    row.followBatchText();
+    steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+    steam.manager.IsShowingVirtualKeyboard.Value = true;
+    let last;
+    api.answers.get_batch_text = () => new Promise((resolve) => { last = resolve; });
+    row.followBatchText();  // the old ask is still on its way: none sent yet
+    assert.equal(asks(), before + 3);
+    late("가나다라");  // the answer to it comes now
+    await settle();
+    assert.equal(asks(), before + 4);  // asked anew
+    assert.equal(steam.hook.memoizedState.strText, "");
+
+    last("");
+    await settle();
+    keyboard.keyboards.delete(steam);
+    delete api.answers.get_batch_text;
+});
+
+test("going to English, the row is not set again, nor from an answer older than a change", async () => {
+    keyboard.keyboardModeTold(mode({ batch: true, hangul: true }));
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    api.answers.get_batch_text = () => Promise.resolve("가나");
+    row.batchTextTold();
+    await settle();
+    assert.equal(steam.hook.memoizedState.strText, "가나");
+
+    // The globe key: Steam empties the row as its layout changes, and the daemon is
+    // about to send what is held.
+    keyboard.keyboardState(steam).toEnglish = true;
+    steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+    steam.hook.shown.length = 0;
+    row.followBatchText();
+    await settle();
+    // Told it was sent while an ask is on its way: that ask's answer is older.
+    let older;
+    api.answers.get_batch_text = () => new Promise((resolve) => { older = resolve; });
+    row.batchTextTold();
+    api.answers.get_batch_text = () => Promise.resolve("");
+    row.batchTextTold();
+    older("가나");
+    await settle();
+    keyboard.keyboardState(steam).toEnglish = false;
+    row.followBatchText();
+    await settle();
+    // The same out of a switch.
+    api.answers.get_batch_text = () => new Promise((resolve) => { older = resolve; });
+    row.batchTextTold();
+    api.answers.get_batch_text = () => Promise.resolve("");
+    row.batchTextTold();
+    older("가나");
+    await settle();
+    assert.deepEqual(steam.hook.shown.filter((text) => text), []);  // never shown again
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    keyboard.updateKeyboards();
+    keyboard.keyboards.delete(steam);
+    delete api.answers.get_batch_text;
+});
+
+test("the keyboards are matched to the mode at each look, though it is asked for less often", () => {
+    keyboard.keyboardModeTold(mode({ active: true }));  // just told: not asked for at the next look
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    const asks = () => api.asked.filter((name) => name === "get_keyboard_mode").length;
+    const before = asks();
+    assert.equal(keyboard.keyboardOpenForGame, false);
+    keyboard.followKeyboardMode();  // the keyboard opened since it was told
+    assert.equal(asks(), before);
+    assert.equal(keyboard.keyboardOpenForGame, true);
+
+    // Not while a switch is on its way: as before, it waits for the switch's answer.
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    api.answers.set_keyboard_hangul = () => new Promise(() => {});
+    keyboard.switchHangulMode(true);
+    keyboard.followKeyboardMode();
+    assert.equal(keyboard.keyboardOpenForGame, true);
+    keyboard.keyboards.delete(steam);
+    delete api.answers.set_keyboard_hangul;
+});
+
+test("closed in Hangul, the keyboard opens in it again, unless the mode was chosen meanwhile", async () => {
+    const switched = [];
+    api.answers.set_keyboard_hangul = (on) => {
+        switched.push(on);
+        return Promise.resolve(mode({ hangul: on, english_on_close: true }));
+    };
+    await keyboard.switchHangulMode(false);  // done with any switch left on its way
+    keyboard.keyboardModeTold(mode({ english_on_close: false }));
+    keyboard.updateKeyboards();  // no keyboard open to begin with
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    const open = async (shown) => {
+        steam.manager.IsShowingVirtualKeyboard.Value = shown;
+        keyboard.updateKeyboards();
+        await settle();
+    };
+    const closeInHangul = async () => {
+        keyboard.keyboardModeTold(mode({ hangul: true, english_on_close: true }));
+        await open(true);
+        await open(false);  // closing goes to English
+        assert.equal(keyboard.keyboardMode.hangul, false);
+        switched.length = 0;
+    };
+
+    await closeInHangul();
+    await open(true);
+    assert.deepEqual(switched, [true]);  // nothing chosen: back to Hangul
+
+    // A toggle key to Hangul and back to English, each told.
+    await closeInHangul();
+    keyboard.keyboardModeTold(mode({ hangul: true, english_on_close: true }));
+    keyboard.keyboardModeTold(mode({ hangul: false, english_on_close: true }));
+    await open(true);
+    assert.deepEqual(switched, []);
+    assert.equal(keyboard.keyboardMode.hangul, false);
+
+    // The same, the backend telling only of where it ended: the panel's button says so.
+    await closeInHangul();
+    keyboard.modeChosenWhileClosed();
+    await open(true);
+    assert.deepEqual(switched, []);
+
+    // Asked for rather than told.
+    await closeInHangul();
+    api.answers.get_keyboard_mode = () => Promise.resolve(mode({ hangul: true, english_on_close: true }));
+    keyboard.askKeyboardMode();
+    await settle();
+    keyboard.keyboardModeTold(mode({ hangul: false, english_on_close: true }));
+    await open(true);
+    assert.deepEqual(switched, []);
+
+    await open(false);
+    keyboard.keyboards.delete(steam);
+    delete api.answers.set_keyboard_hangul;
+    delete api.answers.get_keyboard_mode;
+});
+
+test("the globe key pressed again while the layout switches goes back the other way", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const switched = [];
+    api.answers.set_keyboard_hangul = (on) => {
+        switched.push(on);
+        return Promise.resolve(mode({ hangul: on }));
+    };
+    await keyboard.switchHangulMode(false);  // done with any switch left on its way
+    // A Steam keyboard of its own class, as patched, whose globe key goes from one
+    // layout to the other.
+    class Keyboard {}
+    let globes = 0;
+    let showAfter = 0;  // how long Steam takes to show a globe key's layout
+    const own = {
+        TypeKeyInternal(key) {
+            assert.equal(key.strKey, keyboard.GLOBE_KEY);
+            globes += 1;
+            const show = () => {
+                const name = this.state.standardLayout.name === "english" ? keyboard.KOREAN_LAYOUT : "english";
+                this.state = { ...this.state, standardLayout: { name } };
+            };
+            if (showAfter) setTimeout(show, showAfter);
+            else show();
+        },
+    };
+    keyboard.patchedKeyboardClasses.set(Keyboard.prototype, own);
+    const steam = Object.assign(Object.create(Keyboard.prototype), steamKeyboard());
+    steam.state.standardLayout = { name: "english" };
+    const step = async () => {
+        t.mock.timers.tick(keyboard.LAYOUT_SWITCH_STEP_MS);
+        await new Promise((resolve) => setImmediate(resolve));  // setTimeout is the mock's
+    };
+    const press = async (times, korean, toHangul) => {
+        keyboard.keyboardModeTold(mode({ hangul: steam.state.standardLayout.name === keyboard.KOREAN_LAYOUT }));
+        globes = 0;
+        switched.length = 0;
+        for (let i = 0; i < times; i++) keyboard.pressGlobe(steam, own);  // before the next step looks
+        if (!showAfter) assert.equal(globes, times);  // each at once, as Steam's own
+        for (let i = 0; i < 20; i++) await step();
+        assert.equal(keyboard.showsKorean(steam), korean, `${times} presses`);
+        assert.equal(keyboard.keyboardState(steam).switching, false);
+        assert.deepEqual(switched, toHangul === null ? [] : [toHangul]);
+        return globes;
+    };
+
+    assert.equal(await press(1, true, true), 1);  // as before
+    assert.equal(await press(1, false, false), 1);
+    assert.equal(await press(2, false, null), 2);  // there and back: no switch asked for
+    assert.equal(await press(3, true, true), 3);
+
+    // Steam showing each a little late: not pressed again before it shows, which
+    // would go one layout past.
+    showAfter = 2 * keyboard.LAYOUT_SWITCH_STEP_MS;
+    assert.equal(await press(1, false, false), 1);
+    assert.equal(await press(2, false, null), 2);
+
+    keyboard.patchedKeyboardClasses.delete(Keyboard.prototype);
+    delete api.answers.set_keyboard_hangul;
+});
+
+test("a keyboard opening is matched to the mode as soon as it shows, not at the next look", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    const tick = async (ms) => {
+        t.mock.timers.tick(ms);
+        await flush();
+    };
+    api.answers.set_keyboard_hangul = (on) => Promise.resolve(mode({ hangul: on }));
+    api.answers.get_keyboard_mode = () => Promise.resolve(mode({ hangul: false }));
+    await keyboard.switchHangulMode(false);  // done with any switch left on its way
+    keyboard.keyboardModeTold(mode({ hangul: false }));
+    keyboard.updateKeyboards();  // none open
+    // Closed on the Korean layout, then English chosen: Steam opens it on Korean.
+    class Keyboard {}
+    let globes = 0;
+    const own = {
+        TypeKeyInternal() {
+            globes += 1;
+            const name = this.state.standardLayout.name === "english" ? keyboard.KOREAN_LAYOUT : "english";
+            this.state = { ...this.state, standardLayout: { name } };
+        },
+    };
+    keyboard.patchedKeyboardClasses.set(Keyboard.prototype, own);
+    const steam = Object.assign(Object.create(Keyboard.prototype), steamKeyboard());
+    steam.state.standardLayout = { name: keyboard.KOREAN_LAYOUT };
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    keyboard.keyboards.add(steam);
+
+    keyboard.keyboardShowing();  // Steam tells of it before it shows
+    await tick(2 * keyboard.OPENING_LOOK_MS);
+    assert.equal(globes, 0);
+    steam.manager.IsShowingVirtualKeyboard.Value = true;  // shown now
+    for (let i = 0; i < 4; i++) await tick(keyboard.OPENING_LOOK_MS);
+    assert.equal(keyboard.keyboardOpenForGame, true);
+    assert.equal(steam.state.standardLayout.name, "english");
+    assert.equal(globes, 1);
+    assert.equal(keyboard.openingLook, undefined);  // no more looks once open
+
+    // Opening for good: the looks give up.
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    keyboard.updateKeyboards();
+    keyboard.keyboardShowing();
+    for (let i = 0; i < keyboard.OPENING_LOOKS; i++) await tick(keyboard.OPENING_LOOK_MS);
+    assert.equal(keyboard.openingLook, undefined);
+
+    keyboard.keyboards.delete(steam);
+    keyboard.patchedKeyboardClasses.delete(Keyboard.prototype);
+    delete api.answers.set_keyboard_hangul;
+    delete api.answers.get_keyboard_mode;
+});
+
+test("Caps Lock pressed again quickly in Remote Play switches the host each time, but once per press", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    let sent = 0;
+    api.answers.note_host_toggle = () => {
+        sent += 1;
+        return Promise.resolve();
+    };
+    const send = async () => {
+        t.mock.timers.tick(0);
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));  // setTimeout is the mock's
+    };
+    keyboard.pressCapsOnce();
+    keyboard.pressCapsOnce();  // the same press, by a second path
+    await send();
+    assert.equal(sent, 1);
+    for (let i = 0; i < 3; i++) {  // presses 118ms apart, the shortest measured
+        t.mock.timers.tick(118);
+        keyboard.pressCapsOnce();
+        await send();
+    }
+    assert.equal(sent, 4);
+    t.mock.timers.tick(internals.HOST_TOGGLE_HOLD_MS);  // the last let go
+    await internals.hostToggles;
+    delete api.answers.note_host_toggle;
+});
+
+test("Right Alt for the host is let go before it goes down again, however quickly it is sent", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const steam = globalThis.SteamClient;
+    const keys = [];  // each change of Right Alt, in order
+    globalThis.SteamClient = { Input: { ControllerKeyboardSetKeyState: (key, down) => keys.push(`${key}:${down}`) } };
+    let answer = null;  // the backend's answer to the first note, held back
+    api.answers.note_host_toggle = () => (answer ? Promise.resolve() : new Promise((resolve) => { answer = resolve; }));
+    const flush = async () => {
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));  // setTimeout is the mock's
+    };
+    const sent = [internals.sendHostToggle(), internals.sendHostToggle()];
+    await flush();
+    assert.deepEqual(keys, []);  // waiting for the backend
+    answer();
+    await flush();
+    internals.sendHostToggle();  // the third, while the first is held
+    for (let i = 0; i < 10; i++) {
+        t.mock.timers.tick(internals.HOST_TOGGLE_HOLD_MS);
+        await flush();
+    }
+    const down = `${internals.HOST_TOGGLE_KEY}:true`;
+    const up = `${internals.HOST_TOGGLE_KEY}:false`;
+    assert.deepEqual(keys, [down, up, down, up, down, up]);
+    await Promise.all(sent);
+
+    // A backend that never answers holds the key back a little only.
+    keys.length = 0;
+    api.answers.note_host_toggle = () => new Promise(() => {});
+    internals.sendHostToggle();
+    await flush();
+    t.mock.timers.tick(internals.HOST_TOGGLE_NOTE_WAIT_MS);
+    await flush();
+    t.mock.timers.tick(internals.HOST_TOGGLE_HOLD_MS);
+    await flush();
+    assert.deepEqual(keys, [down, up]);
+
+    globalThis.SteamClient = steam;
+    delete api.answers.note_host_toggle;
+});
+
+test("in Remote Play the globe key's layout switches once its Right Alt is let go", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const steamClient = globalThis.SteamClient;
+    const events = [];  // Right Alt and Steam's globe key, in order
+    globalThis.SteamClient = { Input: { ControllerKeyboardSetKeyState: (key, down) => events.push(down ? "alt down" : "alt up") } };
+    api.answers.note_host_toggle = () => Promise.resolve();
+    api.answers.set_keyboard_hangul = (on) => Promise.resolve(mode({ hangul: on, remote: true }));
+    class Keyboard {}
+    const own = {
+        TypeKeyInternal() {
+            events.push("globe");
+            const name = this.state.standardLayout.name === "english" ? keyboard.KOREAN_LAYOUT : "english";
+            this.state = { ...this.state, standardLayout: { name } };
+        },
+    };
+    keyboard.patchedKeyboardClasses.set(Keyboard.prototype, own);
+    const steam = Object.assign(Object.create(Keyboard.prototype), steamKeyboard());
+    steam.state.standardLayout = { name: "english" };
+    keyboard.keyboardModeTold(mode({ remote: true }));
+    const flush = async () => {
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));  // setTimeout is the mock's
+    };
+
+    keyboard.pressGlobe(steam, own);
+    keyboard.pressGlobe(steam, own);  // again at once: both sent, one after the other
+    for (let i = 0; i < 20; i++) {
+        t.mock.timers.tick(keyboard.LAYOUT_SWITCH_STEP_MS);
+        await flush();
+    }
+    assert.deepEqual(events, ["alt down", "alt up", "globe", "alt down", "alt up", "globe"]);
+    assert.equal(keyboard.showsKorean(steam), false);  // there and back
+
+    keyboard.patchedKeyboardClasses.delete(Keyboard.prototype);
+    globalThis.SteamClient = steamClient;
+    delete api.answers.note_host_toggle;
+    delete api.answers.set_keyboard_hangul;
+    keyboard.keyboardModeTold(mode({}));
+});
+
+test("each game's start is noted as Steam tells, and forgotten as it ends", () => {
+    const steamClient = globalThis.SteamClient;
+    let lifetime = null;
+    globalThis.SteamClient = {
+        GameSessions: { RegisterForAppLifetimeNotifications: (handler) => { lifetime = handler; return { unregister() {} }; } },
+        Streaming: {},
+    };
+    api.answers.notify_change = () => Promise.resolve();
+    const stop = internals.followSteamEvents();
+    const before = Date.now();
+    lifetime({ unAppID: 2860478149, nInstanceID: 1, bRunning: true });
+    assert.ok(internals.gameStartedAt.get("2860478149") >= before);
+    assert.ok(api.asked.includes("notify_change"));  // the backend woken as before
+    lifetime({ unAppID: 2860478149, nInstanceID: 1, bRunning: false });
+    assert.equal(internals.gameStartedAt.has("2860478149"), false);
+    stop();
+    globalThis.SteamClient = steamClient;
+    delete api.answers.notify_change;
+});
+
+test("turning a game with no Wine program on goes on only once confirmed", async () => {
+    const panel = await import("../../src/panel.ts");
+    const shown = [];
+    const showModal = globalThis.DFL.showModal;
+    globalThis.DFL.showModal = (element) => shown.push(element);
+    const props = () => shown.at(-1)[1];  // SP_REACT.createElement here gives [type, props, ...]
+
+    const ok = panel.confirmWithoutWine();
+    props().onOK();
+    assert.equal(await ok, true);
+    const cancelled = panel.confirmWithoutWine();
+    props().onCancel();
+    assert.equal(await cancelled, false);
+    assert.equal(shown.length, 2);
+
+    // The A that closed it, coming back as the panel shows again: dropped from when
+    // it closed or the panel showed, whichever is later, as for the picker.
+    const closed = panel.modalClosedAt;
+    assert.ok(closed > 0);
+    assert.equal(panel.modalEchoed(closed + panel.MODAL_ECHO_MS - 1), true);
+    assert.equal(panel.modalEchoed(closed + panel.MODAL_ECHO_MS), false);  // a hand's press
+    assert.equal(panel.modalEchoed(closed + panel.MODAL_RETURN_MS), false);
+
+    // The A that opened it, reaching it as it appears: no answer, and nothing on.
+    const findSP = globalThis.DFL.findSP;
+    const page = { listeners: [], addEventListener(type, listener) { this.listeners.push(type); }, removeEventListener() {} };
+    globalThis.DFL.findSP = () => ({ document: page });
+    const early = panel.confirmWithoutWine();
+    assert.deepEqual(page.listeners, ["vgp_onok"]);  // the page-level guard, as for the picker
+    props().onOK();
+    assert.equal(await early, false);
+    globalThis.DFL.findSP = findSP;
+
+    globalThis.DFL.showModal = showModal;
+});
+
+test("a dialog's close starts the time in which the press echoed back is dropped", async () => {
+    const panel = await import("../../src/panel.ts");
+    const before = Date.now();
+    panel.noteModalClosed();
+    assert.ok(panel.modalClosedAt >= before);
+    assert.equal(panel.modalEchoed(Date.now()), true);
+    assert.equal(panel.modalEchoed(panel.modalClosedAt + panel.MODAL_ECHO_MS), false);
+});
+
+test("the games to add are the library's Proton ones, each tool read from Steam", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const steamClient = globalThis.SteamClient;
+    const tools = { 1: "proton_11", 2: "", 3: "steamlinuxruntime", 4: "Proton-GE Latest" };  // 5 never answers
+    const unregistered = [];
+    globalThis.SteamClient = { Apps: { RegisterForAppDetails: (appId, handler) => {
+        if (appId in tools) queueMicrotask(() => handler({ strCompatToolName: tools[appId] }));
+        return { unregister: () => unregistered.push(appId) };
+    } } };
+    globalThis.collectionStore = {
+        localGamesCollection: { allApps: [1, 2, 3, 5, 6].map((appid) => ({ appid, display_name: `Game ${appid}`, app_type: 1, rt_last_time_played_or_installed: appid })) },
+        deckDesktopApps: { allApps: [{ appid: 4, display_name: "Shortcut", app_type: 1073741824, rt_last_time_played_or_installed: 10 }] },
+    };
+    const found = internals.protonGames(new Set(["6"]));
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(internals.COMPAT_TOOL_WAIT_MS);
+    assert.deepEqual((await found).map((game) => game.appid), [4, 1]);
+    t.mock.timers.tick(0);
+    assert.deepEqual(unregistered.sort(), [1, 2, 3, 4, 5]);  // each let go, the one with no answer too
+
+    delete globalThis.collectionStore;
+    assert.deepEqual(await internals.protonGames(new Set()), []);  // no store: no game
+    globalThis.SteamClient = steamClient;
+});
+
+// Where changes are not told of, everything is asked for on the timers: the input
+// row's text at each 60 ms look, the mode at each 500 ms look while it may be
+// needed, and every 5 s otherwise. Whether the backend says it cannot send events,
+// or this Decky has none.
+async function askedOnTheTimers(t, told) {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const modeAsks = () => api.asked.filter((name) => name === "get_keyboard_mode").length;
+    const textAsks = () => api.asked.filter((name) => name === "get_batch_text").length;
+    api.answers.get_batch_text = () => Promise.resolve("가");
+    keyboard.keyboardModeTold(told({ active: true, batch: true }));
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    try {
+        let before = textAsks();
+        for (let look = 0; look < 3; look += 1) {
+            row.followBatchText();
+            await settle();
+            t.mock.timers.tick(60);
+        }
+        assert.equal(textAsks(), before + 3);  // each look, not only as told
+
+        before = modeAsks();
+        for (let look = 0; look < 3; look += 1) {
+            keyboard.followKeyboardMode();
+            t.mock.timers.tick(500);
+        }
+        assert.equal(modeAsks(), before + 3);  // each look while it may be needed
+
+        // Closed, and no game using the bridge: every 5 s.
+        steam.manager.IsShowingVirtualKeyboard.Value = false;
+        keyboard.keyboardModeTold(told({ active: false }));
+        before = modeAsks();
+        t.mock.timers.tick(4999);
+        keyboard.followKeyboardMode();
+        assert.equal(modeAsks(), before);
+        t.mock.timers.tick(1);
+        keyboard.followKeyboardMode();
+        assert.equal(modeAsks(), before + 1);
+    }
+    finally {
+        keyboard.keyboards.delete(steam);
+        delete api.answers.get_batch_text;
+        keyboard.keyboardModeTold(mode({ active: false }));
+    }
+}
+
+test("told of changes, the row's text and the mode are asked for only now and then, idle every 30 s", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    api.answers.get_batch_text = () => Promise.resolve("가");
+    keyboard.keyboardModeTold(mode({ active: true, batch: true }));
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    const modeAsks = () => api.asked.filter((name) => name === "get_keyboard_mode").length;
+    const textAsks = () => api.asked.filter((name) => name === "get_batch_text").length;
+    row.batchTextTold();
+    await settle();
+    let before = textAsks();
+    for (let look = 0; look < 3; look += 1) {
+        row.followBatchText();
+        await settle();
+        t.mock.timers.tick(60);
+    }
+    assert.equal(textAsks(), before);
+    keyboard.keyboardModeTold(mode({ active: true, batch: true }));
+    before = modeAsks();
+    keyboard.followKeyboardMode();
+    t.mock.timers.tick(500);
+    keyboard.followKeyboardMode();
+    assert.equal(modeAsks(), before);
+
+    // Closed, and no game using the bridge: every 30 s.
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    keyboard.keyboardModeTold(mode({ active: false }));
+    before = modeAsks();
+    t.mock.timers.tick(5000);
+    keyboard.followKeyboardMode();
+    t.mock.timers.tick(24999);
+    keyboard.followKeyboardMode();
+    assert.equal(modeAsks(), before);
+    t.mock.timers.tick(1);
+    keyboard.followKeyboardMode();
+    assert.equal(modeAsks(), before + 1);
+    keyboard.keyboards.delete(steam);
+    delete api.answers.get_batch_text;
+    keyboard.keyboardModeTold(mode({ active: false }));
+});
+
+test("where the backend says it cannot tell of changes, they are asked for on the timers", async (t) => {
+    await askedOnTheTimers(t, (fields) => mode({ ...fields, events: false }));
+});
+
+test("an answer from a backend that does not say it tells of changes counts as one that does not", async (t) => {
+    await askedOnTheTimers(t, (fields) => {
+        const { events: _events, ...answer } = mode(fields);
+        return answer;
+    });
+});
+
+test("with no events in this Decky, as in its API 1, they are asked for on the timers all the same", async (t) => {
+    const restore = api.withoutEvents();
+    try {
+        assert.equal(keyboard.toldOfChanges(), false);
+        await askedOnTheTimers(t, mode);  // though the backend says it sends them
+    }
+    finally {
+        restore();
+    }
+});
+
+test("an answer to an ask does not undo a mode told of while it was on its way", async () => {
+    keyboard.keyboardModeTold(mode({ hangul: false }));
+    let answer;
+    api.answers.get_keyboard_mode = () => new Promise((resolve) => { answer = resolve; });
+    keyboard.askKeyboardMode();
+    keyboard.keyboardModeTold(mode({ hangul: true }));  // a physical keyboard's switch
+    answer(mode({ hangul: false }));  // read before it
+    await settle();
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: true }));
+
+    // Told of nothing meanwhile: the answer is taken.
+    keyboard.askKeyboardMode();
+    answer(mode({ hangul: false, english_on_close: true }));
+    await settle();
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: false, english_on_close: true }));
+    delete api.answers.get_keyboard_mode;
+    keyboard.keyboardModeTold(mode({ active: false }));
+});
+
+test("where the keyboard is comes from Steam's setting, measured only without it", () => {
+    const steam = steamKeyboard();
+    let measured = 0;
+    const measure = steam.m_keyboardDiv.getBoundingClientRect;
+    steam.m_keyboardDiv.getBoundingClientRect = () => { measured += 1; return measure(); };
+    steam.manager.KeyboardLocation = "center-bottom";
+    assert.equal(internals.keyboardAtTop(steam), false);
+    steam.manager.KeyboardLocation = "center-top";
+    assert.equal(internals.keyboardAtTop(steam), true);
+    assert.equal(measured, 0);
+
+    // No setting, as after a Steam update might be: measured from the element.
+    delete steam.manager.KeyboardLocation;
+    assert.equal(internals.keyboardAtTop(steam), false);  // its middle in the lower half
+    steam.m_keyboardDiv.getBoundingClientRect = () => { measured += 1; return { top: 0, height: 300 }; };
+    assert.equal(internals.keyboardAtTop(steam), true);
+    assert.equal(measured, 2);
+});
+
+test("the row is set again while either copy of its hook lacks the text, and not once both have it", () => {
+    const steam = steamKeyboard();
+    // The fiber walked is the copy drawn before: it still has the row as last set,
+    // while the one on the screen was emptied.
+    const drawn = { memoizedState: { strText: "", nCursorPos: 0, bVisible: false }, next: null };
+    steam.hook.memoizedState = { strText: " ", nCursorPos: 1, bVisible: true };
+    steam._reactInternals.child.alternate = { memoizedState: drawn };
+    const row = internals.findInputRowHook(steam);
+    assert.equal(row.hook, steam.hook);
+    assert.equal(row.alternate, drawn);
+    internals.setInputRow(row, " ");
+    assert.deepEqual(steam.hook.shown, [" "]);  // set again
+    drawn.memoizedState = { strText: " ", nCursorPos: 1, bVisible: true };
+    internals.setInputRow(row, " ");
+    assert.deepEqual(steam.hook.shown, [" "]);  // both have it: not again
+});
+
+test("at the top the row stays, empty, as the keyboard opens and as it goes to English", async () => {
+    keyboard.keyboardModeTold(mode({ batch: true, hangul: true }));
+    const steam = steamKeyboard();
+    steam.manager.KeyboardLocation = "center-top";
+    keyboard.keyboards.add(steam);
+    let answer;
+    api.answers.get_batch_text = () => new Promise((resolve) => { answer = resolve; });
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    row.followBatchText();  // closed: what was held is forgotten
+    steam.manager.IsShowingVirtualKeyboard.Value = true;
+    row.followBatchText();  // just opened: nothing asked for has come yet
+    assert.deepEqual(steam.hook.shown, [" "]);
+
+    answer("가");
+    await settle();
+    assert.deepEqual(steam.hook.shown, [" ", "가"]);
+    // The globe key: going to English, what is held is not shown again, but the row stays.
+    keyboard.keyboardState(steam).toEnglish = true;
+    steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+    row.followBatchText();
+    assert.deepEqual(steam.hook.shown, [" ", "가", " "]);
+
+    // At the bottom, as before: nothing while nothing is to show.
+    keyboard.keyboardState(steam).toEnglish = false;
+    steam.manager.KeyboardLocation = "center-bottom";
+    steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+    steam.hook.shown.length = 0;
+    row.batchTextTold();
+    assert.deepEqual(steam.hook.shown, []);
+    answer("");
+    await settle();
+    steam.manager.IsShowingVirtualKeyboard.Value = false;
+    keyboard.updateKeyboards();
+    keyboard.keyboards.delete(steam);
+    delete api.answers.get_batch_text;
+    keyboard.keyboardModeTold(mode({ active: false }));
+});
+
+test("the row Steam empties is put back as the page changes, drawn at once, while a game holds text for it", async () => {
+    keyboard.keyboardModeTold(mode({ batch: true }));
+    const steam = steamKeyboard();
+    steam.manager.KeyboardLocation = "center-top";
+    const watches = [];
+    const page = globalThis.document;
+    const { querySelector } = page;
+    page.body = { isConnected: true };
+    page.defaultView = {
+        MutationObserver: class {
+            constructor(changed) { this.changed = changed; this.connected = false; watches.push(this); }
+            observe(target, options) { this.connected = true; this.options = options; }
+            disconnect() { this.connected = false; }
+        },
+    };
+    let drawn = 0;
+    globalThis.SP_REACTDOM = { flushSync: (change) => { drawn += 1; change(); } };
+    keyboard.keyboards.add(steam);
+    api.answers.get_batch_text = () => Promise.resolve("");
+    try {
+        row.followBatchText();
+        await settle();
+        assert.equal(watches.length, 1);
+        assert.deepEqual(watches[0].options, { childList: true, subtree: true });
+        steam.hook.shown.length = 0;
+
+        // Steam's input engine empties it: put back within the change, drawn at once.
+        steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+        watches[0].changed();
+        assert.deepEqual(steam.hook.shown, [" "]);
+        assert.equal(drawn, 1);
+        watches[0].changed();  // the change it made itself: nothing more
+        assert.deepEqual(steam.hook.shown, [" "]);
+        assert.equal(drawn, 1);
+
+        // Without flushSync, put back all the same.
+        delete globalThis.SP_REACTDOM;
+        steam.hook.memoizedState = { strText: "", nCursorPos: 0, bVisible: false };
+        watches[0].changed();
+        assert.deepEqual(steam.hook.shown, [" ", " "]);
+
+        // Closed, its element gone: a change of the page looks for no keyboard.
+        let looked = 0;
+        page.querySelector = (selector) => { looked += 1; return querySelector(selector); };
+        steam.manager.IsShowingVirtualKeyboard.Value = false;
+        steam.m_keyboardDiv.isConnected = false;
+        watches[0].changed();
+        assert.equal(looked, 0);
+
+        // Opening, it is made anew: found as the page changes, its row set at once.
+        class SteamKeyboardClass { TypeKeyInternal() {} }
+        const opened = Object.assign(new SteamKeyboardClass(), steamKeyboard());
+        opened.props.VirtualKeyboardManager = steam.manager;
+        opened.manager = steam.manager;
+        steam.manager.IsShowingVirtualKeyboard.Value = true;
+        const key = { __reactFiber$test: { stateNode: opened } };
+        page.querySelector = (selector) => { looked += 1; return selector === "[data-key]" ? key : null; };
+        watches[0].changed();
+        assert.ok(looked > 0);
+        assert.ok(keyboard.keyboards.has(opened));
+        assert.deepEqual(opened.hook.shown, [" "]);
+
+        // No longer holding text for the row: no longer watched.
+        keyboard.keyboardModeTold(mode({ batch: false }));
+        row.followBatchText();
+        assert.equal(watches[0].connected, false);
+        assert.equal(row.pageWatches.size, 0);
+        keyboard.keyboards.delete(opened);
+    }
+    finally {
+        delete globalThis.SP_REACTDOM;
+        delete page.body;
+        delete page.defaultView;
+        page.querySelector = querySelector;
+        keyboard.unpatchKeyboardClasses();
+        keyboard.keyboards.delete(steam);
+        delete api.answers.get_batch_text;
+        keyboard.keyboardModeTold(mode({ active: false }));
+    }
+});
+
+test("a change of the page searches for a keyboard only where one may be opening, and not too often", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+    keyboard.keyboardModeTold(mode({ batch: true }));
+    const watches = [];
+    const page = globalThis.document;
+    const { querySelector } = page;
+    page.body = { isConnected: true };
+    page.defaultView = {
+        MutationObserver: class {
+            constructor(changed) { this.changed = changed; watches.push(this); }
+            observe() {}
+            disconnect() {}
+        },
+    };
+    let looked = 0;
+    let key = null;
+    page.querySelector = (selector) => {
+        if (selector !== "[data-key]") return querySelector(selector);
+        looked += 1;
+        return key;
+    };
+    try {
+        row.unwatchPages();  // no keyboard seen yet
+        row.followBatchText();
+        assert.equal(watches.length, 1);
+        const changed = watches[0].changed;
+
+        // No keyboard seen, so none known to be closed: searched for, but once in a while.
+        changed();
+        assert.equal(looked, 1);
+        changed();
+        t.mock.timers.tick(row.PAGE_SEARCH_MS - 1);
+        changed();
+        assert.equal(looked, 1);
+        t.mock.timers.tick(1);
+        changed();
+        assert.equal(looked, 2);
+
+        // Found open on a field of Steam's own: in the page already, not searched for again.
+        class SteamKeyboardClass { TypeKeyInternal() {} }
+        const own = Object.assign(new SteamKeyboardClass(), steamKeyboard());
+        own.manager.m_ActiveElementProps = { field: true };
+        key = { __reactFiber$test: { stateNode: own } };
+        t.mock.timers.tick(row.PAGE_SEARCH_MS);
+        changed();
+        assert.equal(looked, 3);
+        assert.ok(keyboard.keyboards.has(own));
+        for (let change = 0; change < 3; change += 1) {
+            t.mock.timers.tick(row.PAGE_SEARCH_MS);
+            changed();
+        }
+        assert.equal(looked, 3);
+        assert.deepEqual(own.hook.shown, []);
+
+        // Closed and gone: its manager says so, and nothing is searched for.
+        own.manager.IsShowingVirtualKeyboard.Value = false;
+        own.m_keyboardDiv.isConnected = false;
+        changed();
+        assert.equal(looked, 3);
+        keyboard.keyboards.delete(own);
+    }
+    finally {
+        row.unwatchPages();
+        delete page.body;
+        delete page.defaultView;
+        page.querySelector = querySelector;
+        keyboard.unpatchKeyboardClasses();
+        keyboard.keyboardModeTold(mode({ active: false }));
+    }
+});
+
+test("a game the backend does not take is left without the launch option added for it", async () => {
+    const panel = await import("../../src/panel.ts");
+    const steamClient = globalThis.SteamClient;
+    let options = "%command% -windowed";
+    globalThis.SteamClient = { Apps: {
+        RegisterForAppDetails: (_appId, handler) => {
+            queueMicrotask(() => handler({ strLaunchOptions: options }));
+            return { unregister() {} };
+        },
+        SetAppLaunchOptions: (_appId, next) => { options = next; },
+    } };
+    const game = { appid: 7, app_type: 1 };
+    try {
+        api.answers.set_game_enabled = () => Promise.reject(new Error("no account"));
+        await assert.rejects(panel.enableWithLaunchOption(game, 7), /no account/);
+        assert.equal(options, "%command% -windowed");
+
+        // One set already, as by hand: left as it was.
+        options = "XMODIFIERS=@im=hangulbridge %command%";
+        await assert.rejects(panel.enableWithLaunchOption(game, 7), /no account/);
+        assert.equal(options, "XMODIFIERS=@im=hangulbridge %command%");
+
+        // Taken: the option stays.
+        options = "%command%";
+        api.answers.set_game_enabled = () => Promise.resolve({ games: { 7: {} } });
+        assert.deepEqual(await panel.enableWithLaunchOption(game, 7), { games: { 7: {} } });
+        assert.equal(options, "XMODIFIERS=@im=hangulbridge %command%");
+    }
+    finally {
+        delete api.answers.set_game_enabled;
+        globalThis.SteamClient = steamClient;
+    }
+});

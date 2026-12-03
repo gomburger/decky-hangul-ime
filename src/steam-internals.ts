@@ -3,14 +3,20 @@
 // Every one of them fails towards Steam's own behaviour, never a broken keyboard.
 // The functions named are in this module, unless another module is named: those
 // hold more of the plugin's own behaviour than the access to Steam.
+// This module imports only backend.ts, pure.ts and shared.ts, never those that hold
+// the plugin's own behaviour: what it tells of goes to them through a handler they
+// set (onKeyboardShown). tests/js/imports.test.mjs keeps it so, and the modules free
+// of cycles.
 //
 // Decky
-// - __DECKY_SECRET_INTERNALS_..._deckyLoaderAPIInit, connect() (backend.ts): API 2, else 1;
-//   with neither the plugin does not load.
-// - DFL.findModule (findKeyboardClasses): the keyboard's hashed style classes.
+// - Not one of them: the backend's calls go through @decky/api (backend.ts), Decky's
+//   public API, which connects with API 2, else 1; with neither the plugin does not load.
+//   API 1 has no events (listen): the keyboard mode and the input row's text are
+//   then asked for on timers.
+// - @decky/ui's findModule (findKeyboardClasses): the keyboard's hashed style classes.
 //   None found: no opacity style, and the search backs off (nextClassSearchAt).
-// - DFL.findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
-// - DFL.Router.MainRunningApp (LocaleOptionSection and the game toggle,
+// - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
+// - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
 //   panel.ts): no app, and
 //   the panel shows no game to set.
 //
@@ -18,8 +24,14 @@
 // - Apps.RegisterForAppDetails, Set(Shortcut|App)LaunchOptions (readLaunchOptions,
 //   applyLaunchOptions, applyLocaleOption): no answer in 5 s, and the panel says the options could
 //   not be read.
+// - Apps.RegisterForAppDetails' strCompatToolName, for the apps in the global
+//   collectionStore's localGamesCollection and deckDesktopApps (protonGames, the
+//   panel's game picker): the store gone, the picker lists no game; an app with no
+//   answer in 3 s is left out.
 // - GameSessions / Streaming Register... (followSteamEvents): missing ones are
-//   skipped, and the backend's own looks find the game or stream later.
+//   skipped, and the backend's own looks find the game or stream later. A game's
+//   start (unAppID, bRunning) times the panel's warning of no Wine program
+//   (gameStartedAt): not told, it is timed from the plugin's load.
 // - Input.ControllerKeyboardSetKeyState (sendHostToggle, the host's Right Alt
 //   in Remote Play): failing, the layout still switches here, the host does not.
 //
@@ -31,14 +43,16 @@
 // - VirtualKeyboardManager.m_bDismissOnEnter (keepKeyboardOpen): renamed, the
 //   keyboard closes on Enter as Steam's does.
 // - VirtualKeyboardManager.IsShowingVirtualKeyboard (keyboardShown,
-//   watchKeyboardShown): without Value, whether it shows is read from its element;
+//   watchKeyboardShown, which tells keyboardShowing in keyboard.ts through
+//   onKeyboardShown): without Value, whether it shows is read from its element;
 //   without Subscribe, an opening is found by the next 500 ms look.
 // - VirtualKeyboardManager.m_ActiveElementProps, m_fnVROnTextEnteredOverride
 //   (typingIntoGame): what tells the game apart from Steam's own text fields. If
 //   they change, either the keyboard stays Steam's own in games, or this plugin's
 //   handling reaches Steam's fields: check this first.
 // - VirtualKeyboardManager.HandleVirtualKeyDown (sendLetter), KeyboardLocation
-//   (keyboardAtTop; else measured from the element).
+//   (keyboardAtTop: "center-bottom" or "center-top"; without it, measured from the
+//   element).
 //
 // The keyboard component, found through React's fiber
 // - __reactFiber$ up from a [data-key] element to the component with
@@ -56,19 +70,27 @@
 // - The input row's hook, found by its state's shape (findInputRowHook;
 //   isInputRowState in pure.ts): not found, the backend is told (setBatchRowMissing), and
 //   the Steam keyboard's text is pasted as it is typed rather than held.
+// - SP_REACTDOM.flushSync (drawNow, as the input row is put back in batch-row.ts):
+//   without it, the row put back shows a frame later, and flickers.
 // - The panel's navigation node, TakeFocus (takeSteamFocus): else a browser focus.
+import { findModule } from "@decky/ui";
 import { noteHostToggle, notifyChange } from "./backend";
-import { askKeyboardMode } from "./keyboard";
-import { keepKeyboardOnEnter, setKeepKeyboardOnEnter } from "./opacity";
-import { SHORTCUT_APP_TYPE, withLocaleOption } from "./panel";
-import { addOption, isInputRowState, nextClassSearchAt, removeOption } from "./pure";
+import { addOption, gameChoices, isInputRowState, isProtonTool, nextClassSearchAt, removeOption, withLocaleOption } from "./pure";
+import type { GameChoice, LibraryApp } from "./pure";
+import { SHORTCUT_APP_TYPE, keepKeyboardOnEnter, setKeepKeyboardOnEnter } from "./shared";
 
 // Steam's own objects have no published types. These names say what each is; each
 // is any, as nothing here can check what Steam hands over.
 export type SteamKeyboard = any;  // the keyboard component: TypeKeyInternal, state, props
 export type KeyboardManager = any;  // a window's VirtualKeyboardManager
 export type InputRowHook = any;  // the input row's state hook in React's fiber
-export type SteamApp = any;  // an app, as DFL.Router.MainRunningApp gives it
+// The hook, and the same hook in the fiber's other copy (React keeps the one drawn
+// and the one drawn next): either may be the one on the screen.
+export interface InputRow {
+    hook: InputRowHook;
+    alternate: InputRowHook | null;
+}
+export type SteamApp = any;  // an app, as @decky/ui's Router.MainRunningApp gives it
 
 // Steam closes its keyboard on Enter through this flag on each window's keyboard
 // manager, and sets the flag for single-line text. While the setting is on, the flag
@@ -122,7 +144,7 @@ export function findKeyboardClasses(): string[] {
     if (keyboardClasses && Date.now() < keyboardClassRetryAt) return keyboardClasses;
     const found = new Set<string>();
     try {
-        DFL.findModule((module: any) => {
+        findModule((module: any) => {
             if (module && typeof module === "object") {
                 if (typeof module.VirtualKeyboardContainer === "string") found.add(module.VirtualKeyboardContainer);
                 if (typeof module.ModalVirtualKeyboardContainer === "string") found.add(module.ModalVirtualKeyboardContainer);
@@ -195,19 +217,39 @@ export function sendLetter(keyboard: SteamKeyboard, letter: string, shift: boole
 export const HOST_TOGGLE_KEY = 104;  // Right Alt, in Steam's keyboard key list
 export const HOST_TOGGLE_HOLD_MS = 50;
 
-export async function sendHostToggle() {
+// One after another: pressed again quickly, the next would otherwise go down
+// before the last is let go, as the backend's answer and a busy Steam move them
+// apart, and two presses would come as one held key (measured with the globe key).
+// The backend is waited for a little only, so one call never holds the rest back.
+export const HOST_TOGGLE_NOTE_WAIT_MS = 200;
+export let hostToggles: Promise<void> = Promise.resolve();
+
+export function sendHostToggle() {
+    hostToggles = hostToggles.then(pressHostToggle);
+    return hostToggles;
+}
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function pressHostToggle() {
     try {
-        await noteHostToggle();
+        await Promise.race([noteHostToggle(), wait(HOST_TOGGLE_NOTE_WAIT_MS)]);
     }
     catch {
         /* sent all the same */
     }
     try {
         SteamClient.Input.ControllerKeyboardSetKeyState(HOST_TOGGLE_KEY, true);
-        setTimeout(() => SteamClient.Input.ControllerKeyboardSetKeyState(HOST_TOGGLE_KEY, false), HOST_TOGGLE_HOLD_MS);
     }
     catch {
-        /* Steam changed: the layout switches all the same */
+        return;  // Steam changed: the layout switches all the same
+    }
+    await wait(HOST_TOGGLE_HOLD_MS);
+    try {
+        SteamClient.Input.ControllerKeyboardSetKeyState(HOST_TOGGLE_KEY, false);
+    }
+    catch {
+        /* as above */
     }
 }
 
@@ -215,12 +257,20 @@ export const keyboardShowWatches = new Map<KeyboardManager, { Unsubscribe?: () =
 
 // Steam tells as its keyboard opens, sooner than the next look finds it. Without
 // that, as in a Steam that no longer tells it, the looks alone find it.
+// What to do as a keyboard opens: told by the module that keeps the keyboard, as
+// this one imports none of the plugin's own behaviour.
+export let keyboardShownHandler = () => {};
+
+export function onKeyboardShown(handler: () => void) {
+    keyboardShownHandler = handler;
+}
+
 export function watchKeyboardShown(manager: KeyboardManager) {
     if (!manager || keyboardShowWatches.has(manager)) return;
     let subscription = null;
     try {
         subscription = manager.IsShowingVirtualKeyboard?.Subscribe?.((shown: boolean) => {
-            if (shown) askKeyboardMode();
+            if (shown) keyboardShownHandler();
         }) ?? null;
     }
     catch {
@@ -242,8 +292,10 @@ export function unwatchKeyboardShown() {
 }
 
 // The row the Japanese keyboard shows what it composes in. It draws a state of its
-// own, which is where the text goes.
-export function findInputRowHook(keyboard: SteamKeyboard): InputRowHook | null {
+// own, which is where the text goes. The tree is walked from the keyboard's own
+// fiber, which may be the copy React drew before: the same hook in the other copy
+// comes with it.
+export function findInputRowHook(keyboard: SteamKeyboard): InputRow | null {
     const stack: any[] = [keyboard._reactInternals?.child];
     while (stack.length) {
         const fiber = stack.pop();
@@ -251,18 +303,45 @@ export function findInputRowHook(keyboard: SteamKeyboard): InputRowHook | null {
         stack.push(fiber.sibling, fiber.child);
         let hook = fiber.memoizedState;
         if (!hook || typeof hook !== "object" || !("queue" in hook)) continue;
-        for (; hook; hook = hook.next) {
-            if (isInputRowState(hook.memoizedState) && hook.queue?.dispatch) return hook;
+        let other = fiber.alternate?.memoizedState ?? null;
+        for (; hook; hook = hook.next, other = other?.next ?? null) {
+            if (isInputRowState(hook.memoizedState) && hook.queue?.dispatch) {
+                return { hook, alternate: isInputRowState(other?.memoizedState) ? other : null };
+            }
         }
     }
     return null;
 }
 
-// Against what the row has now, as changing layout empties it.
-export function setInputRow(hook: InputRowHook | null, text: string) {
-    const shown = hook?.memoizedState;
-    if (!shown || (shown.strText === text && shown.bVisible === (text !== ""))) return;
-    hook.queue.dispatch({ strText: text, nCursorPos: text.length, bVisible: text !== "" });
+// Against what the row has now, as changing layout empties it. Set again unless
+// both copies have it: the copy drawn before may still show the text set last
+// while the one on the screen was emptied, and judged by it alone the row would
+// stay empty until Steam draws it anew (seen for 1.5 s). The dispatch is the
+// same for both. Once drawn twice, both have it.
+export function setInputRow(row: InputRow | null, text: string) {
+    if (!row?.hook?.memoizedState || inputRowHas(row, text)) return;
+    row.hook.queue.dispatch({ strText: text, nCursorPos: text.length, bVisible: text !== "" });
+}
+
+export function inputRowHas(row: InputRow, text: string) {
+    const has = (hook: InputRowHook | null) => !hook || (hook.memoizedState?.strText === text && hook.memoizedState?.bVisible === (text !== ""));
+    return has(row.hook) && has(row.alternate);
+}
+
+// Has React draw what change makes at once, before the page is painted, rather
+// than at its next turn.
+export function drawNow(change: () => void) {
+    const flushSync = (window as any).SP_REACTDOM?.flushSync;
+    if (typeof flushSync !== "function") {
+        change();
+        return;
+    }
+    try {
+        flushSync(change);
+    }
+    catch {
+        change();  // not while React draws: at its next turn, as without it
+    }
 }
 
 // Steam keeps the row's text to a third of the width, cut off at the start so that
@@ -274,8 +353,13 @@ export function widenInputRow(keyboard: SteamKeyboard) {
 
 // At the top of the screen the keyboard grows downwards as the row comes, and the
 // keys move under the finger: there the row stays, empty while nothing is held.
+// Asked at each look: Steam's setting says where it is, one of its locations
+// ("center-bottom", "center-top"), read as cheaply as it changes. Measuring the
+// element instead could force a layout each time, as after a letter (measured up
+// to 3.6 ms), so only without the setting.
 export function keyboardAtTop(keyboard: SteamKeyboard): boolean {
-    if (keyboard.props?.VirtualKeyboardManager?.KeyboardLocation === "center-top") return true;
+    const location = keyboard.props?.VirtualKeyboardManager?.KeyboardLocation;
+    if (typeof location === "string") return location.includes("top");
     const root = keyboard.m_keyboardDiv;
     const view = root?.ownerDocument?.defaultView;
     if (!root || !view) return false;
@@ -297,13 +381,15 @@ export function readLaunchOptions(appId: number, isShortcut: boolean): Promise<s
     });
 }
 
-export async function applyLaunchOptions(app: SteamApp, enabled: boolean) {
+// Returns whether the options changed: false where they had it, or did not, already.
+export async function applyLaunchOptions(app: SteamApp, enabled: boolean): Promise<boolean> {
     const isShortcut = app.app_type === SHORTCUT_APP_TYPE;
     const current = await readLaunchOptions(app.appid, isShortcut);
     const next = enabled ? addOption(current) : removeOption(current);
-    if (next === current) return;
+    if (next === current) return false;
     if (isShortcut) SteamClient.Apps.SetShortcutLaunchOptions(app.appid, next);
     else SteamClient.Apps.SetAppLaunchOptions(app.appid, next);
+    return true;
 }
 
 export async function applyLocaleOption(app: SteamApp, enabled: boolean) {
@@ -336,19 +422,34 @@ export function takeSteamFocus(element: Element | null | undefined) {
 
 // Steam tells when a game or a Remote Play stream starts or ends: the backend looks
 // at once, rather than at its next idle look.
+// When each game started, as Steam told, and when the plugin loaded, for a game that
+// was running already.
+export const gameStartedAt = new Map<string, number>();
+export const loadedAt = Date.now();
+
+function noteAppLifetime(notification: any) {
+    const appId = notification?.unAppID;
+    if (appId == null) return;
+    if (notification.bRunning) gameStartedAt.set(String(appId), Date.now());
+    else gameStartedAt.delete(String(appId));
+}
+
 export function followSteamEvents() {
     const wake = () => notifyChange().catch(() => {});
     const registrations: { unregister: () => void }[] = [];
-    const register = (source: any, name: string) => {
+    const register = (source: any, name: string, handler: (...args: any[]) => void = wake) => {
         try {
-            const registration = source?.[name]?.(wake);
+            const registration = source?.[name]?.(handler);
             if (registration?.unregister) registrations.push(registration);
         }
         catch {
             /* not in this Steam: the backend's own looks still find it */
         }
     };
-    register(SteamClient.GameSessions, "RegisterForAppLifetimeNotifications");
+    register(SteamClient.GameSessions, "RegisterForAppLifetimeNotifications", (notification: any) => {
+        noteAppLifetime(notification);
+        wake();
+    });
     register(SteamClient.Streaming, "RegisterForStreamingClientStarted");
     register(SteamClient.Streaming, "RegisterForStreamingClientFinished");
     return () => {
@@ -361,4 +462,42 @@ export function followSteamEvents() {
             }
         }
     };
+}
+
+// The installed Steam games and the non-Steam shortcuts.
+export function libraryApps(): LibraryApp[] {
+    const store = (window as any).collectionStore;
+    return [...(store?.localGamesCollection?.allApps ?? []), ...(store?.deckDesktopApps?.allApps ?? [])];
+}
+
+// The compatibility tool Steam runs an app with, "" for none, or null with no
+// answer in time.
+export const COMPAT_TOOL_WAIT_MS = 3000;
+
+export function readCompatTool(appId: number): Promise<string | null> {
+    return new Promise((resolve) => {
+        let registration: any = null;
+        const timeout = setTimeout(() => {
+            registration?.unregister?.();
+            resolve(null);
+        }, COMPAT_TOOL_WAIT_MS);
+        try {
+            registration = SteamClient.Apps.RegisterForAppDetails(appId, (details: any) => {
+                clearTimeout(timeout);
+                setTimeout(() => registration?.unregister?.(), 0);
+                resolve(details?.strCompatToolName ?? "");
+            });
+        }
+        catch {
+            clearTimeout(timeout);
+            resolve(null);
+        }
+    });
+}
+
+// The library's games that run with Proton and are not registered, to add.
+export async function protonGames(registered: Set<string>): Promise<GameChoice[]> {
+    const choices = gameChoices(libraryApps(), SHORTCUT_APP_TYPE, registered);
+    const tools = await Promise.all(choices.map((choice) => readCompatTool(choice.appid)));
+    return choices.filter((_choice, index) => isProtonTool(tools[index]));
 }

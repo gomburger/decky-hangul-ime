@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
-    addOption, afterOneKey, isInputRowState, keyboardModeDue, nextClassSearchAt, removeOption, stillTyping, toggleOn,
-    withoutCapsLock,
+    NO_WINE_WAIT_MS, addOption, afterOneKey, batchTextDue, gameChoices, hasWineProgram, isInputRowState, isProtonTool, keyboardModeDue,
+    nextClassSearchAt, removeOption, runsWithoutWine, stillTyping, toggleOn, withLocaleOption, withoutCapsLock,
 } from "../../src/pure.ts";
 
 const OPTION = "XMODIFIERS=@im=hangulbridge";
@@ -34,6 +34,16 @@ describe("launch options", () => {
         assert.equal(removeOption("XMODIFIERS=@im=fcitx %command%"), "XMODIFIERS=@im=fcitx %command%");
         assert.equal(removeOption(`${OPTION}x %command%`), `${OPTION}x %command%`);
         assert.equal(removeOption(""), "");
+    });
+
+    test("the Korean locale goes before the command, in place of one set by hand, and comes out", () => {
+        const LOCALE = "HOST_LC_ALL=ko_KR.UTF-8";
+        assert.equal(withLocaleOption("", true), `${LOCALE} %command%`);
+        assert.equal(withLocaleOption(`${OPTION} %command%`, true), `${LOCALE} ${OPTION} %command%`);
+        assert.equal(withLocaleOption("HOST_LC_ALL=ja_JP.UTF-8 %command% -dx11", true), `${LOCALE} %command% -dx11`);
+        assert.equal(withLocaleOption("-dx11", true), `${LOCALE} %command% -dx11`);
+        assert.equal(withLocaleOption(`${LOCALE} %command%`, false), "");
+        assert.equal(withLocaleOption(`${LOCALE} ${OPTION} %command%`, false), `${OPTION} %command%`);
     });
 
     test("adding and removing gives back options that had a command", () => {
@@ -114,6 +124,28 @@ describe("asking for the keyboard mode", () => {
         assert.equal(keyboardModeDue(false, false, 4999), false);
         assert.equal(keyboardModeDue(false, false, 5000), true);
     });
+
+    test("told of each change, every 2 s while it may be needed, and every 30 s otherwise", () => {
+        assert.equal(keyboardModeDue(true, false, 1999, true), false);
+        assert.equal(keyboardModeDue(false, true, 1999, true), false);
+        assert.equal(keyboardModeDue(true, true, 2000, true), true);
+        assert.equal(keyboardModeDue(false, false, 5000, true), false);
+        assert.equal(keyboardModeDue(false, false, 29999, true), false);
+        assert.equal(keyboardModeDue(false, false, 30000, true), true);
+    });
+});
+
+describe("asking for the input row's text", () => {
+
+    test("on every look where the backend does not tell of a change", () => {
+        assert.equal(batchTextDue(false, false, 0), true);
+    });
+
+    test("told of each change, as it is told, and every 2 s all the same", () => {
+        assert.equal(batchTextDue(true, true, 0), true);
+        assert.equal(batchTextDue(false, true, 1999), false);
+        assert.equal(batchTextDue(false, true, 2000), true);
+    });
 });
 
 describe("letters held while switching to Hangul", () => {
@@ -133,5 +165,56 @@ describe("letters held while switching to Hangul", () => {
 
     test("with the keyboard closed, nothing goes", () => {
         assert.deepEqual(stillTyping(held, () => false), []);
+    });
+});
+
+describe("games with no Wine program", () => {
+
+    const processes = [{ app_id: "3" }, { app_id: "3" }, { app_id: "2331900503" }];
+
+    test("a game has a Wine program when one runs with its app id, a number or not", () => {
+        assert.equal(hasWineProgram(processes, "3"), true);
+        assert.equal(hasWineProgram(processes, 2331900503), true);
+        assert.equal(hasWineProgram(processes, "4"), false);
+        assert.equal(hasWineProgram([], "3"), false);
+    });
+
+    test("one with none is told of only once it has run long enough to start them", () => {
+        const started = 1_000_000;
+        assert.equal(runsWithoutWine([], "4", started, started + NO_WINE_WAIT_MS - 1), false);
+        assert.equal(runsWithoutWine([], "4", started, started + NO_WINE_WAIT_MS), true);
+        assert.equal(runsWithoutWine(processes, "3", started, started + 10 * NO_WINE_WAIT_MS), false);
+    });
+});
+
+describe("games to add from the library", () => {
+
+    const SHORTCUT = 1073741824;
+
+    test("Steam games and shortcuts, each once, none registered, the last played first", () => {
+        const apps = [
+            { appid: 10, display_name: "Old", app_type: 1, rt_last_time_played_or_installed: 100 },
+            { appid: 20, display_name: "Shortcut", app_type: SHORTCUT, rt_last_time_played_or_installed: 300 },
+            { appid: 30, display_name: "Registered", app_type: 1, rt_last_time_played_or_installed: 500 },
+            { appid: 40, display_name: "A tool", app_type: 4, rt_last_time_played_or_installed: 400 },
+            { appid: 20, display_name: "Shortcut", app_type: SHORTCUT, rt_last_time_played_or_installed: 300 },
+            { appid: 50, display_name: " ", app_type: 1, rt_last_time_played_or_installed: 200 },
+            { appid: 0, display_name: "No id", app_type: 1 },
+        ];
+        assert.deepEqual(gameChoices(apps, SHORTCUT, new Set(["30"])), [
+            { appid: 20, name: "Shortcut", appType: SHORTCUT },
+            { appid: 50, name: "앱 ID 50", appType: 1 },
+            { appid: 10, name: "Old", appType: 1 },
+        ]);
+    });
+
+    test("the same time, by name", () => {
+        const apps = [{ appid: 2, display_name: "B", app_type: 1 }, { appid: 1, display_name: "A", app_type: 1 }];
+        assert.deepEqual(gameChoices(apps, SHORTCUT, new Set()).map((game) => game.name), ["A", "B"]);
+    });
+
+    test("a Proton is any tool named so; none, Linux runtimes and others are not", () => {
+        for (const name of ["proton_11", "proton_experimental", "Proton-GE Latest", "GE-Proton11-14-x86_64"]) assert.equal(isProtonTool(name), true, name);
+        for (const name of ["", null, undefined, "steamlinuxruntime", "steamlinuxruntime_sniper", "Luxtorpeda"]) assert.equal(isProtonTool(name), false, String(name));
     });
 });

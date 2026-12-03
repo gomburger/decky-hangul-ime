@@ -7,6 +7,7 @@
     "strict": true,
     "useUnknownInCatchVariables": false,
     "noEmit": true,
+    "noEmitOnError": true,
     "skipLibCheck": true,
     "removeComments": false,
     "verbatimModuleSyntax": true,

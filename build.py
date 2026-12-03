@@ -2,7 +2,7 @@
 """Package the plugin for Decky's "Install Plugin from ZIP File".
 
 Runs the tests, the frontend's too where Node is installed, checks that
-dist/index.js is what src/ builds to, where the build tools are installed, and that
+dist/ is what src/ builds to, where the build tools are installed, and that
 it parses in Steam's own engine when Steam is reachable, then writes decky-hangul-ime-<version>.zip, version from
 package.json, to the folder above the project, and checks that every file in the
 zip matches its source. `build.py DIR` writes to DIR instead.
@@ -11,8 +11,8 @@ zip matches its source. `build.py DIR` writes to DIR instead.
 import json
 import os
 import pathlib
+import re
 import shutil
-import tempfile
 import subprocess
 import sys
 import zipfile
@@ -20,11 +20,16 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent
 NAME = "decky-hangul-ime"
 OUT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT.parent
-FILES = ["package.json", "main.py", "plugin.json", "LICENSE", "README.md", "dist/index.js"] + sorted(
+# The frontend as built, and its source map: the sources of what is bundled with it.
+DIST_FILES = ["dist/index.js", "dist/index.js.map"]
+FILES = ["package.json", "main.py", "plugin.json", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"] + DIST_FILES + sorted(
     f"py_modules/{path.name}" for path in (ROOT / "py_modules").glob("*.py")
 )
-# A helper kept beside the project, not shipped: evaluates JavaScript in a Steam page.
-CEF_EVAL = ROOT.parent / "decky-hangul-ime-tools" / "cef_eval.py"
+# A helper kept in the repository, not shipped: evaluates JavaScript in a Steam page.
+CEF_EVAL = ROOT / "tools" / "cef_eval.py"
+# The helper's VERSION this needs: 2 reads the expression from stdin. An older one
+# would take "-" as the expression, and the check would pass as Steam not reached.
+CEF_EVAL_VERSION = 2
 
 
 def run_tests():
@@ -40,24 +45,44 @@ def run_tests():
 
 
 def check_frontend_build():
-    """dist/index.js is committed, so that a release needs no Node: it has to be
-    what src/ builds to now. The build also type-checks src/ and stops on an error.
-    Needs Node and the tools from package-lock.json (npm ci)."""
+    """dist/ is committed, so that a release needs no Node: it has to be what src/
+    builds to now. The build also type-checks src/ and stops on an error. Needs Node
+    and the tools from package-lock.json (npm ci).
+
+    Decky's rollup preset always builds into dist/, emptying it first, so the build
+    runs there, and what was committed is put back if it fails or comes out different."""
     node = shutil.which("node")
     rollup = ROOT / "node_modules" / "rollup" / "dist" / "bin" / "rollup"
     if not node or not rollup.exists():
         print("frontend build check: skipped, " + ("no node" if not node else "no build tools (npm ci)"))
         return
-    with tempfile.TemporaryDirectory() as folder:
-        built = pathlib.Path(folder) / "index.js"
+    committed = {name: (ROOT / name).read_bytes() if (ROOT / name).exists() else None for name in DIST_FILES}
+    try:
         result = subprocess.run(
-            [node, str(rollup), "-c", "--file", str(built), "--silent"], cwd=ROOT, capture_output=True, text=True,
+            [node, str(rollup), "-c", "--silent"], cwd=ROOT, capture_output=True, text=True, timeout=300,
         )
-        if result.returncode:
-            sys.exit(f"frontend build failed:\n{result.stdout}{result.stderr}")
-        if built.read_bytes() != (ROOT / "dist/index.js").read_bytes():
-            sys.exit("dist/index.js is not what src/ builds to: run npm run build")
-    print("frontend build check: dist/index.js is built from src/, OK")
+    except subprocess.TimeoutExpired:
+        result = None
+    built = {name: (ROOT / name).read_bytes() if (ROOT / name).exists() else None for name in DIST_FILES}
+    if result is None or result.returncode or built != committed:
+        restore_dist(committed)
+    if result is None:
+        sys.exit("frontend build timed out")
+    if result.returncode:
+        sys.exit(f"frontend build failed:\n{result.stdout}{result.stderr}")
+    if built != committed:
+        sys.exit("dist/ is not what src/ builds to: run npm run build")
+    print("frontend build check: dist/ is built from src/, OK")
+
+
+def restore_dist(files):
+    for name, data in files.items():
+        path = ROOT / name
+        if data is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(data)
 
 
 def run_js_tests():
@@ -82,11 +107,15 @@ def check_script():
     if not CEF_EVAL.exists():
         print("parse check: skipped, no CEF helper")
         return
+    found = re.search(r"^VERSION = (\d+)$", CEF_EVAL.read_text(encoding="utf-8"), re.MULTILINE)
+    if not found or int(found.group(1)) < CEF_EVAL_VERSION:
+        sys.exit(f"parse check: {CEF_EVAL} is older than version {CEF_EVAL_VERSION} (reading stdin)")
     source = (ROOT / "dist/index.js").read_text(encoding="utf-8")
     source = "\n".join(line for line in source.split("\n") if not line.startswith("export "))
     expression = "(()=>{try{new Function(%s);return 'parse ok'}catch(e){return 'ERR '+e}})()" % json.dumps(source)
+    # On stdin: the bundle is longer than one argument may be (128 KiB on Linux).
     result = subprocess.run(
-        [sys.executable, str(CEF_EVAL), "SharedJSContext", expression], capture_output=True, text=True,
+        [sys.executable, str(CEF_EVAL), "SharedJSContext", "-"], input=expression, capture_output=True, text=True,
     )
     answer = result.stdout.strip()
     if "parse ok" in answer:

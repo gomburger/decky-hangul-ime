@@ -68,6 +68,9 @@ ESCAPE_CODE = 1
 # game. Once it is up, a moment for a Shift held with it too.
 TOGGLE_SETTLE_SECONDS = 0.08
 TOGGLE_RELEASE_GIVE_UP_SECONDS = 1.0
+# While a toggle key is down, how often X is asked whether it still is, in case its
+# release goes elsewhere: shorter than a quick second press.
+TOGGLE_KEY_LOOK_SECONDS = 0.02
 FIRST_PRINTABLE_KEYSYM, LAST_PRINTABLE_KEYSYM = 0x20, 0x7E
 # The wake key goes this long after Enter at least: before, the field opened by
 # Enter does not take the key yet.
@@ -384,6 +387,7 @@ class Daemon:
         self.server.on_toggle_released = self._toggle_released
         self.server.on_grabbed_key = self._grabbed_key
         self.toggle_timer = None
+        self.toggle_key_timer = None
 
         def path(name):
             return state_path(RUNTIME_DIR, display, name)
@@ -467,6 +471,9 @@ class Daemon:
             mode.write("1" if enabled else "0")
 
     def _toggle_mode(self):
+        if self.toggle_key_timer:
+            self.toggle_key_timer.cancel()
+        self.toggle_key_timer = self.timers.call_later(TOGGLE_KEY_LOOK_SECONDS, self._look_at_toggle_key)
         if self.hangul_mode and self.output is self.paste_output and self._has_text_to_send():
             self.paste_output.pause()
             self._wait_for_toggle(TOGGLE_RELEASE_GIVE_UP_SECONDS)
@@ -479,6 +486,11 @@ class Daemon:
         if self.toggle_timer:
             self.toggle_timer.cancel()
         self.toggle_timer = self.timers.call_later(seconds, self._toggle_is_up)
+
+    def _look_at_toggle_key(self):
+        self.toggle_key_timer = None
+        if self.server.check_toggle_keys_up():
+            self.toggle_key_timer = self.timers.call_later(TOGGLE_KEY_LOOK_SECONDS, self._look_at_toggle_key)
 
     def _toggle_released(self):
         if self.toggle_timer:

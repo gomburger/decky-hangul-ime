@@ -1,18 +1,8 @@
-// The plugin's backend, main.py, through Decky's loader: each call it answers.
+// The plugin's backend, main.py, through Decky's loader (@decky/api, which finds the
+// plugin by its name in plugin.json): each call it answers.
 
-export const manifest = { name: "Hangul IME Bridge" };
-export const API_VERSION = 2;
-export const internalAPIConnection = window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit;
-if (!internalAPIConnection) {
-    throw new Error("[Hangul IME Bridge] Decky Loader API is not available");
-}
-export let api: any;  // Decky's loader connection: no published types
-try {
-    api = internalAPIConnection.connect(API_VERSION, manifest.name);
-}
-catch {
-    api = internalAPIConnection.connect(1, manifest.name);
-}
+import { addEventListener, callable, removeEventListener } from "@decky/api";
+
 // What the backend answers with, as main.py builds it (current_state, keyboard_mode).
 export type GameSettings = Record<string, boolean | number>;
 
@@ -41,6 +31,7 @@ export interface PanelState {
     toggle_keys: string[];
     paused: boolean;
     hangul_mode: boolean;
+    mode_switchable: boolean;
 }
 
 export interface KeyboardMode {
@@ -49,12 +40,12 @@ export interface KeyboardMode {
     english_on_close: boolean;
     batch?: boolean;
     remote?: boolean;
+    // Whether the backend can tell of each change (main.py events_sent).
+    events?: boolean;
 }
 
-type Call<Args extends unknown[], Result> = (...args: Args) => Promise<Result>;
 export type AppId = string | number;
 
-export const callable: <Args extends unknown[], Result>(name: string) => Call<Args, Result> = api.callable;
 export const getState = callable<[], PanelState>("get_state");
 export const setGameInput = callable<[AppId, string, boolean], PanelState>("set_game_input");
 export const setGameEnabled = callable<[AppId, boolean], PanelState>("set_game_enabled");
@@ -79,3 +70,20 @@ export const setAccount = callable<[string], string[]>("set_account");
 export const claimGames = callable<[string[]], PanelState>("claim_games");
 export const getBatchText = callable<[], string>("get_batch_text");
 export const setBatchRowMissing = callable<[boolean], void>("set_batch_row_missing");
+
+// Events the backend sends as what they tell of changes (main.py has the same names):
+// the keyboard mode, as getKeyboardMode answers, and that the input row's text
+// changed, without the text, which getBatchText then gives.
+export const KEYBOARD_MODE_EVENT = "keyboard_mode";
+export const BATCH_TEXT_EVENT = "batch_text_changed";
+// Decky's API 1 has no events: there, everything is asked for on timers. Where it
+// has them, the backend still may not send them (keyboardMode.events), and what is
+// counted on is both (toldOfChanges in keyboard.ts). Read as it is asked, not once.
+export const eventsHeard = () => typeof addEventListener === "function";
+
+// Listen to one of them, until the function it returns is called.
+export function listen<Args extends unknown[]>(event: string, handle: (...args: Args) => void): () => void {
+    if (!eventsHeard()) return () => {};
+    const listener = addEventListener<Args>(event, handle);
+    return () => removeEventListener(event, listener);
+}

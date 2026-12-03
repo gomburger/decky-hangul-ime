@@ -2,19 +2,14 @@
 // open on Enter, and its opacity.
 import { getState } from "./backend";
 import type { PanelState } from "./backend";
-import { keepPanelState } from "./panel";
+import { keepPanelState, setKeepKeyboardOnEnter } from "./shared";
 import { findKeyboardClasses, keepKeyboardOpen, steamDocuments, watchKeyboardShown } from "./steam-internals";
 
 export const KEYBOARD_OPACITY_MIN = 30;
 export const KEYBOARD_OPACITY_MAX = 100;
 export const KEYBOARD_OPACITY_STEP = 5;
 
-export let keepKeyboardOnEnter = true;
 export let keyboardOpacity = KEYBOARD_OPACITY_MAX;
-
-export function setKeepKeyboardOnEnter(enabled: boolean) {
-    keepKeyboardOnEnter = enabled;
-}
 
 export function setKeyboardOpacity(percent: number) {
     keyboardOpacity = percent;
@@ -61,7 +56,7 @@ export function loadConvenienceSettings() {
     getState()
         .then((state) => {
             keepPanelState(state);
-            keepKeyboardOnEnter = Boolean(state.keep_keyboard_on_enter);
+            setKeepKeyboardOnEnter(Boolean(state.keep_keyboard_on_enter));
             followOpacitySettings(state);
         })
         .catch(() => {

@@ -490,6 +490,16 @@ class DaemonPasteTest(unittest.TestCase):
         self.clock.run()
         self.assertEqual(self.pastes(), ["마"])
 
+    def test_a_toggle_key_is_looked_at_until_x_has_it_up(self):
+        looks = []
+        down = iter([True, True, False])
+        self.daemon.server.check_toggle_keys_up = lambda: looks.append(self.clock.now) or next(down)
+        self.daemon._toggle_mode()
+        self.clock.run()
+        step = xim_daemon.TOGGLE_KEY_LOOK_SECONDS
+        self.assertEqual([round(t, 3) for t in looks], [round(step, 3), round(2 * step, 3), round(3 * step, 3)])
+        self.assertIsNone(self.daemon.toggle_key_timer)
+
     def test_toggling_without_text_holds_nothing_back(self):
         self.start_batching()
         self.daemon._toggle_mode()

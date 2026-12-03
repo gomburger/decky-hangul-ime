@@ -3,9 +3,12 @@ each other. No X server is needed: the daemon's server is a fake."""
 
 import asyncio
 import importlib.util
+import logging
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -13,6 +16,11 @@ sys.dont_write_bytecode = True
 
 
 def load_backend(settings_dir):
+    # Decky logs the backend; here what it warns of goes nowhere, rather than to the
+    # terminal, unless a test listens for it (assertLogs).
+    logger = logging.getLogger("hangul-ime-bridge")
+    if not logger.handlers:
+        logger.addHandler(logging.NullHandler())
     os.environ["DECKY_PLUGIN_SETTINGS_DIR"] = settings_dir
     os.environ["DECKY_PLUGIN_DIR"] = ROOT
     spec = importlib.util.spec_from_file_location("hangul_backend", os.path.join(ROOT, "main.py"))
@@ -82,10 +90,26 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.backend.input_state_path(":1", self.backend.MODE_REQUEST), daemon.mode_request_file)
         self.assertEqual(xim_daemon.read_milliseconds(daemon.paste_gap_file, 0), 0.04)
 
+    def test_logging_is_left_to_decky(self):
+        # Decky sets the root logger up before the plugin loads: the backend adds
+        # nothing to it, and writes no log file of its own.
+        root = logging.getLogger()
+        handlers, level = root.handlers[:], root.level
+        root.handlers.clear()
+        try:
+            load_backend(os.path.join(self.base, "again"))
+            self.assertEqual(root.handlers, [])
+            self.assertFalse(any(name.endswith(".log") for _, _, names in os.walk(self.base) for name in names))
+        finally:
+            for handler in root.handlers:
+                handler.close()
+            root.handlers[:] = handlers
+            root.setLevel(level)
+
     def test_send_methods_exclude_each_other(self):
         plugin, bridge = self.backend.Plugin, self.backend.bridge
         run = asyncio.run
-        run(plugin.set_game_input(plugin, "7", "physical", True))
+        run(plugin.set_game_enabled(plugin, "7", True))
         state = run(plugin.set_send_method(plugin, "7", "paste"))
         self.assertTrue(state["games"]["7"]["paste"])
         self.assertFalse(state["games"]["7"]["direct"])
@@ -105,7 +129,7 @@ class BackendTest(unittest.TestCase):
         run(plugin.set_game_enabled(plugin, "7", True))
         bridge.in_game, bridge.active_game = True, "7"
         self.assertEqual(run(plugin.get_keyboard_mode(plugin)),
-                         {"active": True, "hangul": False, "english_on_close": True, "batch": False})
+                         {"active": True, "hangul": False, "english_on_close": True, "batch": False, "events": False})
         run(plugin.set_send_method(plugin, "7", "direct"))
         self.assertTrue(run(plugin.get_keyboard_mode(plugin))["active"])  # in every mode
         bridge.in_game = False
@@ -147,6 +171,59 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(run(plugin.set_keyboard_hangul(plugin, False))["hangul"])
         self.assertEqual(requests, [True, True, False])
 
+    def switch_with_a_daemon(self, switch, taken_after=None, physical=True):
+        """Time a switch to Hangul, with a daemon taking the request after the
+        seconds given, or never."""
+        backend, bridge = self.backend, self.backend.bridge
+        bridge.xim_servers = {":1": None}
+        bridge.input_state[(":1", backend.PHYSICAL)] = physical
+        mode_file = backend.input_state_path(":1", backend.MODE)
+        requests = []
+
+        def fake_request(enabled):
+            requests.append(enabled)
+            if taken_after is not None:
+                def take():
+                    with open(mode_file, "w", encoding="utf-8") as mode:
+                        mode.write("1" if enabled else "0")
+                threading.Timer(taken_after, take).start()
+        backend.request_hangul_mode = fake_request
+        start = time.monotonic()
+        answer = asyncio.run(switch(backend.Plugin, True))
+        return answer, time.monotonic() - start, requests
+
+    def test_the_panel_switch_answers_once_the_daemon_has_the_mode(self):
+        plugin = self.backend.Plugin
+        state, took, requests = self.switch_with_a_daemon(plugin.set_hangul_mode, taken_after=0.02)
+        self.assertTrue(state["hangul_mode"])
+        self.assertEqual(requests, [True])
+        self.assertLess(took, 0.2)  # not the 0.3 s it always waited
+
+    def test_a_switch_no_daemon_takes_answers_at_once(self):
+        plugin, backend = self.backend.Plugin, self.backend
+        for switch in (plugin.set_hangul_mode, plugin.set_keyboard_hangul):
+            _answer, took, requests = self.switch_with_a_daemon(switch, physical=False)
+            self.assertEqual(requests, [True])  # asked all the same
+            self.assertLess(took, backend.MODE_POLL_SECONDS)
+
+    def test_the_panel_can_switch_only_what_a_daemon_takes(self):
+        backend, bridge = self.backend, self.backend.bridge
+        bridge.xim_servers = {":1": None}
+        self.assertFalse(backend.current_state()["mode_switchable"])
+        bridge.input_state[(":1", backend.PHYSICAL)] = True  # a game using physical keys in focus
+        self.assertTrue(backend.current_state()["mode_switchable"])
+        bridge.input_state[(":1", backend.PHYSICAL)] = False
+        bridge.remote_app = "1260320"  # Remote Play: the host is switched
+        self.assertTrue(backend.current_state()["mode_switchable"])
+
+    def test_a_switch_the_daemon_never_takes_is_given_up(self):
+        backend = self.backend
+        backend.MODE_SETTLE_SECONDS = 0.1
+        state, took, _requests = self.switch_with_a_daemon(backend.Plugin.set_hangul_mode)
+        self.assertFalse(state["hangul_mode"])
+        self.assertGreaterEqual(took, 0.1)
+        self.assertLess(took, 0.3)
+
     def test_wake_is_per_game_and_off_at_first(self):
         plugin, run = self.backend.Plugin, asyncio.run
         state = run(plugin.set_game_enabled(plugin, "3", True))
@@ -179,10 +256,9 @@ class BackendTest(unittest.TestCase):
         fresh.use_account(ACCOUNT)
         self.assertEqual(fresh.paste_gap_ms, 45)
 
-    def test_one_toggle_uses_both_keyboards(self):
-        plugin, bridge, run = self.backend.Plugin, self.backend.bridge, asyncio.run
-        state = run(plugin.set_game_enabled(plugin, "5", True))
-        self.assertTrue(state["games"]["5"]["virtual"] and state["games"]["5"]["physical"])
+    def test_turning_a_game_on_again_keeps_its_options_and_off_forgets_it(self):
+        plugin, run = self.backend.Plugin, asyncio.run
+        run(plugin.set_game_enabled(plugin, "5", True))
         run(plugin.set_send_method(plugin, "5", "paste"))
         state = run(plugin.set_game_enabled(plugin, "5", True))
         self.assertTrue(state["games"]["5"]["paste"])  # turning it on again keeps the options
@@ -224,6 +300,31 @@ class BackendTest(unittest.TestCase):
         fresh.use_account(ACCOUNT)
         self.assertFalse(fresh.games["3"]["paste_batch"])
         self.assertTrue(self.backend.clean_game({"virtual": True})["paste_batch"])
+
+    def test_a_registered_game_always_uses_both_keyboards(self):
+        plugin, run = self.backend.Plugin, asyncio.run
+        game = run(plugin.set_game_enabled(plugin, "3", True))["games"]["3"]
+        self.assertTrue(game["virtual"] and game["physical"])
+        # Saved off by an older version, which could: on again as it is read.
+        saved = self.backend.clean_game({"virtual": True, "physical": False, "paste": True})
+        self.assertTrue(saved["virtual"] and saved["physical"])
+        self.assertTrue(saved["paste"])
+
+    def test_only_the_options_turned_on_one_by_one_are_taken_one_by_one(self):
+        plugin, run = self.backend.Plugin, asyncio.run
+        run(plugin.set_game_enabled(plugin, "3", True))
+        for option in ("virtual", "physical", "direct", "paste", "other"):
+            with self.assertRaises(ValueError, msg=option):
+                run(plugin.set_game_input(plugin, "3", option, True))
+        game = run(plugin.get_state(plugin))["games"]["3"]
+        self.assertFalse(game["direct"] or game["paste"])
+        self.assertTrue(game["physical"])
+        for option in self.backend.GAME_TOGGLES:
+            self.assertTrue(run(plugin.set_game_input(plugin, "3", option, True))["games"]["3"][option])
+        # Not for a game that is not registered: it is not registered by it either.
+        with self.assertRaises(ValueError):
+            run(plugin.set_game_input(plugin, "4", "ime_wake", True))
+        self.assertNotIn("4", run(plugin.get_state(plugin))["games"])
 
     def test_a_game_running_without_the_option_is_left_alone(self):
         plugin, bridge, run = self.backend.Plugin, self.backend.bridge, asyncio.run
@@ -350,6 +451,45 @@ class BackendTest(unittest.TestCase):
         bridge.follow_remote_play()
         self.assertNotIn("remote", run(plugin.get_keyboard_mode(plugin)))
 
+    def test_hangul_comes_back_with_the_game_that_lost_focus_in_it(self):
+        backend, bridge = self.backend, self.backend.bridge
+        bridge.follow_remote_play = lambda found=None: None
+        backend.scan_steam = lambda: (1, None)
+        backend.steam_info = lambda pid: (":0",)
+        backend.list_displays = lambda: [":0", ":1"]
+        backend.display_served = lambda display: False  # none started here
+        bridge.xim_servers = {":1": None}
+        bridge.game_unlinked = lambda app: False
+        bridge.games = {"3": {backend.PHYSICAL: True}, "4": {backend.PHYSICAL: True}, "5": {}}
+        mode_file = backend.input_state_path(":1", backend.MODE)
+        requests = []
+        backend.request_hangul_mode = requests.append
+
+        def focus(app, hangul=None):
+            if hangul is not None:
+                with open(mode_file, "w", encoding="utf-8") as mode:
+                    mode.write("1" if hangul else "0")
+            bridge.current_focus = lambda display: (app, app and int(app))
+            bridge.sync()
+            physical = backend.state_path(self.runtime, ":1", backend.PHYSICAL)
+            with open(physical, encoding="utf-8") as told:
+                return told.read(), list(requests)
+
+        self.assertEqual(focus("3", hangul=True), ("1", []))
+        self.assertEqual(focus("1000", hangul=True), ("0", []))  # the Steam menu, say
+        self.assertEqual(focus("3", hangul=False), ("1", [True]))  # asked for after the game's options
+        requests.clear()
+        self.assertEqual(focus("5", hangul=True), ("0", []))  # a game not using physical keys
+        self.assertEqual(focus("3", hangul=False), ("1", [True]))
+        requests.clear()
+        # English as it lost focus: left alone.
+        focus("1000", hangul=False)
+        self.assertEqual(focus("3"), ("1", []))
+        # Another such game had focus meanwhile: forgotten.
+        focus("1000", hangul=True)
+        focus("4", hangul=False)
+        self.assertEqual(focus("3"), ("1", []))  # straight from the other game
+
     def test_no_focus_watch_while_paused_or_with_no_game(self):
         bridge = self.backend.bridge
         stopped = []
@@ -473,7 +613,7 @@ class BackendTest(unittest.TestCase):
     def test_each_account_has_its_own_games(self):
         plugin, bridge = self.backend.Plugin, self.backend.bridge
         run(plugin.set_game_enabled(plugin, "3", True))
-        run(plugin.set_game_input(plugin, "3", "paste", True))
+        run(plugin.set_send_method(plugin, "3", "paste"))
         self.assertEqual(run(plugin.set_account(plugin, "200")), [])
         self.assertEqual(run(plugin.get_state(plugin))["games"], {})
         run(plugin.set_game_enabled(plugin, "4", True))
