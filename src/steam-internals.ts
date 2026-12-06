@@ -14,7 +14,12 @@
 //   API 1 has no events (listen): the keyboard mode and the input row's text are
 //   then asked for on timers.
 // - @decky/ui's findModule (findKeyboardClasses): the keyboard's hashed style classes.
-//   None found: no opacity style, and the search backs off (nextClassSearchAt).
+//   None found: no opacity style, and the search backs off (nextClassSearchAt). Newer
+//   Steam names them nowhere: then learned from an open keyboard, the element under
+//   navID "virtual keyboard" (learnFromKeyboard, called by findKeyboards in
+//   keyboard.ts), and the first opening shows Steam's own opacity for a moment.
+//   The holder of the frame and its dark backdrop over Steam's pages is learned so
+//   too (learnKeyboardBackdrop): not found, the backdrop shows through the keyboard.
 // - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
 // - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
 //   panel.ts): no app, and
@@ -137,6 +142,8 @@ export function resetKeyboardClasses() {
     keyboardClasses = null;
     keyboardClassMisses = 0;
     keyboardClassRetryAt = 0;
+    keyboardClassesLearned = false;
+    keyboardBackdropHolders = [];
 }
 
 export function findKeyboardClasses(): string[] {
@@ -161,6 +168,73 @@ export function findKeyboardClasses(): string[] {
         keyboardClassRetryAt = nextClassSearchAt(keyboardClassMisses, Date.now());
     }
     return keyboardClasses;
+}
+
+// Newer Steam builds its interface from ES modules, where each style class is a
+// variable of its own with no name to search for, so findModule finds none. An
+// open keyboard shows them instead: its frame is the element made under the node
+// with navID "virtual keyboard", and holds the keyboard's class beside its theme's,
+// which the layout inside (m_keyboardDiv) holds too. Learned only where the search
+// found none, and added to: the desktop's keyboard has a class of its own.
+// Over Steam's own pages the frame sits in a holder beside a dark, blurred backdrop
+// (the one with a backdrop-filter): the opacity style hides it, as it would show
+// through the keyboard. Its holder is learned from an open keyboard in every Steam,
+// by its first class, the one it always has.
+export const KEYBOARD_NAV_ID = "virtual keyboard";
+export let keyboardClassesLearned = false;
+export let keyboardBackdropHolders: string[] = [];
+export const keyboardDivsLookedAt = new WeakSet<Element>();
+
+// Whether anything new was learned from this keyboard; each one looked at once.
+export function learnFromKeyboard(keyboard: SteamKeyboard): boolean {
+    const inner: Element | undefined = keyboard?.m_keyboardDiv;
+    if (!inner || keyboardDivsLookedAt.has(inner)) return false;
+    keyboardDivsLookedAt.add(inner);
+    const frame = keyboardFrame(inner);
+    if (!frame) return false;
+    const classes = learnKeyboardClasses(frame, inner);
+    const backdrop = learnKeyboardBackdrop(frame);
+    return classes || backdrop;
+}
+
+export function keyboardFrame(inner: Element): Element | null {
+    for (let element = inner.parentElement; element; element = element.parentElement) {
+        if (madeUnderNavId(element, KEYBOARD_NAV_ID)) return element;
+    }
+    return null;
+}
+
+export function learnKeyboardClasses(frame: Element, inner: Element): boolean {
+    if (findKeyboardClasses().length > 0 && !keyboardClassesLearned) return false;
+    const innerClasses = new Set(Array.from(inner.classList ?? []));
+    const known = keyboardClasses ?? [];
+    const learned = Array.from(frame.classList).filter((name) => !innerClasses.has(name) && !known.includes(name));
+    if (learned.length === 0) return false;
+    keyboardClasses = [...known, ...learned];
+    keyboardClassesLearned = true;
+    return true;
+}
+
+export function learnKeyboardBackdrop(frame: Element): boolean {
+    const holder = frame.parentElement;
+    const view = frame.ownerDocument?.defaultView;
+    const name = holder?.classList?.[0];
+    if (!holder || !view || !name || keyboardBackdropHolders.includes(name)) return false;
+    const blurred = (element: Element) => !["", "none"].includes(view.getComputedStyle(element).backdropFilter ?? "");
+    if (!Array.from(holder.children).some((element) => element !== frame && blurred(element))) return false;
+    keyboardBackdropHolders = [...keyboardBackdropHolders, name];
+    return true;
+}
+
+// Whether a component between this element and the element above it has the navID.
+export function madeUnderNavId(element: Element, navId: string): boolean {
+    const fiberKey = Object.keys(element).find((key) => key.startsWith("__reactFiber$"));
+    const own = fiberKey ? (element as any)[fiberKey] : null;
+    for (let fiber = own; fiber; fiber = fiber.return) {
+        if (fiber !== own && typeof fiber.type === "string") return false;
+        if (fiber.memoizedProps?.navID === navId) return true;
+    }
+    return false;
 }
 
 export function steamDocuments() {

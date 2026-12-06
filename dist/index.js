@@ -215,7 +215,12 @@ function isProtonTool(name) {
 //   API 1 has no events (listen): the keyboard mode and the input row's text are
 //   then asked for on timers.
 // - @decky/ui's findModule (findKeyboardClasses): the keyboard's hashed style classes.
-//   None found: no opacity style, and the search backs off (nextClassSearchAt).
+//   None found: no opacity style, and the search backs off (nextClassSearchAt). Newer
+//   Steam names them nowhere: then learned from an open keyboard, the element under
+//   navID "virtual keyboard" (learnFromKeyboard, called by findKeyboards in
+//   keyboard.ts), and the first opening shows Steam's own opacity for a moment.
+//   The holder of the frame and its dark backdrop over Steam's pages is learned so
+//   too (learnKeyboardBackdrop): not found, the backdrop shows through the keyboard.
 // - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
 // - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
 //   panel.ts): no app, and
@@ -317,6 +322,8 @@ function resetKeyboardClasses() {
     keyboardClasses = null;
     keyboardClassMisses = 0;
     keyboardClassRetryAt = 0;
+    keyboardClassesLearned = false;
+    keyboardBackdropHolders = [];
 }
 function findKeyboardClasses() {
     if (keyboardClasses?.length)
@@ -344,6 +351,76 @@ function findKeyboardClasses() {
         keyboardClassRetryAt = nextClassSearchAt(keyboardClassMisses, Date.now());
     }
     return keyboardClasses;
+}
+// Newer Steam builds its interface from ES modules, where each style class is a
+// variable of its own with no name to search for, so findModule finds none. An
+// open keyboard shows them instead: its frame is the element made under the node
+// with navID "virtual keyboard", and holds the keyboard's class beside its theme's,
+// which the layout inside (m_keyboardDiv) holds too. Learned only where the search
+// found none, and added to: the desktop's keyboard has a class of its own.
+// Over Steam's own pages the frame sits in a holder beside a dark, blurred backdrop
+// (the one with a backdrop-filter): the opacity style hides it, as it would show
+// through the keyboard. Its holder is learned from an open keyboard in every Steam,
+// by its first class, the one it always has.
+const KEYBOARD_NAV_ID = "virtual keyboard";
+let keyboardClassesLearned = false;
+let keyboardBackdropHolders = [];
+const keyboardDivsLookedAt = new WeakSet();
+// Whether anything new was learned from this keyboard; each one looked at once.
+function learnFromKeyboard(keyboard) {
+    const inner = keyboard?.m_keyboardDiv;
+    if (!inner || keyboardDivsLookedAt.has(inner))
+        return false;
+    keyboardDivsLookedAt.add(inner);
+    const frame = keyboardFrame(inner);
+    if (!frame)
+        return false;
+    const classes = learnKeyboardClasses(frame, inner);
+    const backdrop = learnKeyboardBackdrop(frame);
+    return classes || backdrop;
+}
+function keyboardFrame(inner) {
+    for (let element = inner.parentElement; element; element = element.parentElement) {
+        if (madeUnderNavId(element, KEYBOARD_NAV_ID))
+            return element;
+    }
+    return null;
+}
+function learnKeyboardClasses(frame, inner) {
+    if (findKeyboardClasses().length > 0 && !keyboardClassesLearned)
+        return false;
+    const innerClasses = new Set(Array.from(inner.classList ?? []));
+    const known = keyboardClasses ?? [];
+    const learned = Array.from(frame.classList).filter((name) => !innerClasses.has(name) && !known.includes(name));
+    if (learned.length === 0)
+        return false;
+    keyboardClasses = [...known, ...learned];
+    keyboardClassesLearned = true;
+    return true;
+}
+function learnKeyboardBackdrop(frame) {
+    const holder = frame.parentElement;
+    const view = frame.ownerDocument?.defaultView;
+    const name = holder?.classList?.[0];
+    if (!holder || !view || !name || keyboardBackdropHolders.includes(name))
+        return false;
+    const blurred = (element) => !["", "none"].includes(view.getComputedStyle(element).backdropFilter ?? "");
+    if (!Array.from(holder.children).some((element) => element !== frame && blurred(element)))
+        return false;
+    keyboardBackdropHolders = [...keyboardBackdropHolders, name];
+    return true;
+}
+// Whether a component between this element and the element above it has the navID.
+function madeUnderNavId(element, navId) {
+    const fiberKey = Object.keys(element).find((key) => key.startsWith("__reactFiber$"));
+    const own = fiberKey ? element[fiberKey] : null;
+    for (let fiber = own; fiber; fiber = fiber.return) {
+        if (fiber !== own && typeof fiber.type === "string")
+            return false;
+        if (fiber.memoizedProps?.navID === navId)
+            return true;
+    }
+    return false;
 }
 function steamDocuments() {
     const documents = new Set([document]);
@@ -676,6 +753,95 @@ async function protonGames(registered) {
     const choices = gameChoices(libraryApps(), SHORTCUT_APP_TYPE, registered);
     const tools = await Promise.all(choices.map((choice) => readCompatTool(choice.appid)));
     return choices.filter((_choice, index) => isProtonTool(tools[index]));
+}
+
+// The convenience settings that reach Steam's own keyboard in every window: staying
+// open on Enter, and its opacity.
+const KEYBOARD_OPACITY_MIN = 30;
+const KEYBOARD_OPACITY_MAX = 100;
+const KEYBOARD_OPACITY_STEP = 5;
+let keyboardOpacity = KEYBOARD_OPACITY_MAX;
+function setKeyboardOpacity(percent) {
+    keyboardOpacity = percent;
+}
+const CONVENIENCE_RETRY_MS = 3000;
+// On the desktop, where that is asked for, the keyboard keeps its own opacity.
+let opacityOffHere = false;
+const OPACITY_STYLE_ID = "hangul-ime-keyboard-opacity";
+// A stylesheet link rather than a style element: Steam copies the links of its
+// own document into each window it makes, so the desktop's keyboard window, made
+// anew at each opening, has the style from the start rather than at the next
+// patchKeyboards.
+function opacityStyleHref(css) {
+    return `data:text/css,${encodeURIComponent(css)}`;
+}
+// The keyboard at its opacity. Over Steam's own pages, its holder takes its place
+// below the page, which Steam shrinks to the space above it: nothing would show
+// through. So there the holder lies over the page's foot instead, and the dark
+// backdrop beside the keyboard, everything else in the holder, is hidden.
+function opacityCss(classes, holders, percent) {
+    const keyboard = `${classes.map((name) => `.${name}`).join(",")}{opacity:${percent / 100} !important;}`;
+    if (holders.length === 0)
+        return keyboard;
+    const others = classes.map((name) => `:not(.${name})`).join("");
+    const over = `${holders.map((name) => `.${name}`).join(",")}{position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}`;
+    return `${keyboard}${over}${holders.map((name) => `.${name}>${others}`).join(",")}{opacity:0 !important;}`;
+}
+function applyKeyboardOpacity() {
+    const classes = findKeyboardClasses();
+    const css = opacityOffHere || keyboardOpacity >= KEYBOARD_OPACITY_MAX || classes.length === 0
+        ? ""
+        : opacityCss(classes, keyboardBackdropHolders, keyboardOpacity);
+    for (const target of steamDocuments()) {
+        let link = target.getElementById(OPACITY_STYLE_ID);
+        if (!css) {
+            link?.remove();
+            continue;
+        }
+        if (!link) {
+            link = target.createElement("link");
+            link.rel = "stylesheet";
+            link.id = OPACITY_STYLE_ID;
+            target.head.appendChild(link);
+        }
+        const href = opacityStyleHref(css);
+        if (link.getAttribute("href") !== href)
+            link.setAttribute("href", href);
+    }
+}
+function removeKeyboardOpacity() {
+    for (const target of steamDocuments()) {
+        target.getElementById(OPACITY_STYLE_ID)?.remove();
+    }
+}
+function followOpacitySettings(state) {
+    keyboardOpacity = state.keyboard_opacity;
+    opacityOffHere = Boolean(state.desktop_mode && state.opacity_off_on_desktop);
+    applyKeyboardOpacity();
+}
+// The convenience settings, read once as the plugin loads: only this panel changes
+// them afterwards, and it sets them here as it does. Whether Steam is on the desktop
+// holds until Steam starts again, which loads the plugin again too.
+let convenienceTimer = null; // a timer handle, or null
+function loadConvenienceSettings() {
+    getState()
+        .then((state) => {
+        keepPanelState(state);
+        setKeepKeyboardOnEnter(Boolean(state.keep_keyboard_on_enter));
+        followOpacitySettings(state);
+    })
+        .catch(() => {
+        convenienceTimer = setTimeout(loadConvenienceSettings, CONVENIENCE_RETRY_MS);
+    });
+}
+// Windows come and go, the keyboard's own on the desktop among them: each gets the
+// Enter setting and the opacity style, from the values kept here.
+function patchKeyboards() {
+    window.SteamUIStore?.WindowStore?.SteamUIWindows?.forEach((steamWindow) => {
+        keepKeyboardOpen(steamWindow.VirtualKeyboardManager);
+        watchKeyboardShown(steamWindow.VirtualKeyboardManager);
+    });
+    applyKeyboardOpacity();
 }
 
 // The Steam keyboard, in a game that uses the bridge. Its Korean layout types each
@@ -1176,6 +1342,8 @@ function findKeyboards() {
             continue;
         watchKeyboardShown(keyboard.props?.VirtualKeyboardManager);
         patchKeyboardClass(keyboard);
+        if (learnFromKeyboard(keyboard))
+            applyKeyboardOpacity();
         if (!keyboards.has(keyboard)) {
             keyboards.add(keyboard);
             keyboard.forceUpdate?.();
@@ -1662,72 +1830,6 @@ function batchTextTold() {
     batchTextChanged = true;
     batchText = null;
     followBatchText();
-}
-
-// The convenience settings that reach Steam's own keyboard in every window: staying
-// open on Enter, and its opacity.
-const KEYBOARD_OPACITY_MIN = 30;
-const KEYBOARD_OPACITY_MAX = 100;
-const KEYBOARD_OPACITY_STEP = 5;
-let keyboardOpacity = KEYBOARD_OPACITY_MAX;
-function setKeyboardOpacity(percent) {
-    keyboardOpacity = percent;
-}
-const CONVENIENCE_RETRY_MS = 3000;
-// On the desktop, where that is asked for, the keyboard keeps its own opacity.
-let opacityOffHere = false;
-const OPACITY_STYLE_ID = "hangul-ime-keyboard-opacity";
-function applyKeyboardOpacity() {
-    const classes = findKeyboardClasses();
-    const css = opacityOffHere || keyboardOpacity >= KEYBOARD_OPACITY_MAX || classes.length === 0
-        ? ""
-        : `${classes.map((name) => `.${name}`).join(",")}{opacity:${keyboardOpacity / 100} !important;}`;
-    for (const target of steamDocuments()) {
-        let style = target.getElementById(OPACITY_STYLE_ID);
-        if (!style) {
-            if (!css)
-                continue;
-            style = target.createElement("style");
-            style.id = OPACITY_STYLE_ID;
-            target.head.appendChild(style);
-        }
-        if (style.textContent !== css)
-            style.textContent = css;
-    }
-}
-function removeKeyboardOpacity() {
-    for (const target of steamDocuments()) {
-        target.getElementById(OPACITY_STYLE_ID)?.remove();
-    }
-}
-function followOpacitySettings(state) {
-    keyboardOpacity = state.keyboard_opacity;
-    opacityOffHere = Boolean(state.desktop_mode && state.opacity_off_on_desktop);
-    applyKeyboardOpacity();
-}
-// The convenience settings, read once as the plugin loads: only this panel changes
-// them afterwards, and it sets them here as it does. Whether Steam is on the desktop
-// holds until Steam starts again, which loads the plugin again too.
-let convenienceTimer = null; // a timer handle, or null
-function loadConvenienceSettings() {
-    getState()
-        .then((state) => {
-        keepPanelState(state);
-        setKeepKeyboardOnEnter(Boolean(state.keep_keyboard_on_enter));
-        followOpacitySettings(state);
-    })
-        .catch(() => {
-        convenienceTimer = setTimeout(loadConvenienceSettings, CONVENIENCE_RETRY_MS);
-    });
-}
-// Windows come and go, the keyboard's own on the desktop among them: each gets the
-// Enter setting and the opacity style, from the values kept here.
-function patchKeyboards() {
-    window.SteamUIStore?.WindowStore?.SteamUIWindows?.forEach((steamWindow) => {
-        keepKeyboardOpen(steamWindow.VirtualKeyboardManager);
-        watchKeyboardShown(steamWindow.VirtualKeyboardManager);
-    });
-    applyKeyboardOpacity();
 }
 
 // The Quick Access panel: the game's settings, the send method, and the

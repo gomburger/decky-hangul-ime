@@ -930,3 +930,125 @@ test("a game the backend does not take is left without the launch option added f
         globalThis.SteamClient = steamClient;
     }
 });
+
+test("where no style class is named, the keyboard's is learned from it as it opens, and its opacity set", async () => {
+    const opacity = await import("../../src/opacity.ts");
+    const navFiber = (navID, above = null) => ({ type: () => null, memoizedProps: { navID }, return: above });
+    const element = (classes, parentElement, fiber) => ({ classList: classes, parentElement, ...(fiber ? { __reactFiber$test: fiber } : {}) });
+    // The frame under "virtual keyboard", holding the theme also on the layout inside.
+    const frame = (keyboardClass) => {
+        const outer = element(["wrapper-"], null, { type: "div", memoizedProps: {}, return: navFiber("something else") });
+        return element(["DEX", keyboardClass], outer, { type: "div", memoizedProps: {}, return: navFiber("virtual keyboard", outer.__reactFiber$test) });
+    };
+    const layoutIn = (parent) => element(["layout-", "DEX", "Panel"], element([], parent, { type: "div", memoizedProps: {}, return: null }));
+    class SteamKeyboardClass { TypeKeyInternal() {} }
+    const steam = Object.assign(new SteamKeyboardClass(), steamKeyboard());
+    steam.m_keyboardDiv = Object.assign(layoutIn(frame("keyboard-")), { isConnected: true });
+    const styles = new Map();
+    const saved = { querySelector: document.querySelector, getElementById: document.getElementById };
+    try {
+        internals.resetKeyboardClasses();
+        assert.deepEqual(internals.findKeyboardClasses(), []);  // findModule finds none
+        Object.assign(document, {
+            querySelector: (selector) => selector === "[data-key]" ? { __reactFiber$test: { stateNode: steam } } : null,
+            getElementById: (id) => styles.get(id) ?? null,
+            createElement: (tag) => {
+                const attributes = new Map();
+                const link = {
+                    tag, getAttribute: (name) => attributes.get(name) ?? null, setAttribute: (name, value) => attributes.set(name, value),
+                    remove: () => styles.delete(link.id),
+                };
+                return link;
+            },
+            head: { appendChild: (link) => styles.set(link.id, link) },
+        });
+        opacity.setKeyboardOpacity(60);
+        keyboard.findKeyboards();
+        assert.deepEqual(internals.findKeyboardClasses(), ["keyboard-"]);
+        // As a stylesheet link, which Steam copies into each window it makes.
+        const link = () => styles.get(opacity.OPACITY_STYLE_ID);
+        assert.equal(link()?.tag, "link");
+        assert.equal(link().rel, "stylesheet");
+        assert.equal(link().getAttribute("href"), opacity.opacityStyleHref(".keyboard-{opacity:0.6 !important;}"));
+        assert.equal(decodeURIComponent(link().getAttribute("href").replace(/^data:text\/css,/, "")), ".keyboard-{opacity:0.6 !important;}");
+        opacity.setKeyboardOpacity(80);
+        opacity.applyKeyboardOpacity();
+        assert.equal(link().getAttribute("href"), opacity.opacityStyleHref(".keyboard-{opacity:0.8 !important;}"));
+        opacity.setKeyboardOpacity(opacity.KEYBOARD_OPACITY_MAX);  // Steam's own: the link is gone
+        opacity.applyKeyboardOpacity();
+        assert.equal(link(), undefined);
+
+        // The same keyboard looked at again: nothing more. The desktop's: its class added.
+        assert.equal(internals.learnFromKeyboard(steam), false);
+        const desktop = { m_keyboardDiv: layoutIn(frame("desktop-")) };
+        assert.equal(internals.learnFromKeyboard(desktop), true);
+        assert.deepEqual(internals.findKeyboardClasses(), ["keyboard-", "desktop-"]);
+
+        // With no element under "virtual keyboard", nothing is learned.
+        internals.resetKeyboardClasses();
+        const unmarked = element(["DEX", "other-"], null, { type: "div", memoizedProps: {}, return: navFiber("something else") });
+        assert.equal(internals.learnFromKeyboard({ m_keyboardDiv: layoutIn(unmarked) }), false);
+        assert.deepEqual(internals.findKeyboardClasses(), []);
+    }
+    finally {
+        delete document.createElement;
+        delete document.head;
+        Object.assign(document, saved);
+        keyboard.unpatchKeyboardClasses();
+        keyboard.keyboards.delete(steam);
+        opacity.setKeyboardOpacity(opacity.KEYBOARD_OPACITY_MAX);
+        internals.resetKeyboardClasses();
+    }
+});
+
+test("over Steam's own pages the keyboard lies over the page, its dark backdrop hidden, with its opacity", async () => {
+    const opacity = await import("../../src/opacity.ts");
+    const view = { getComputedStyle: (element) => ({ backdropFilter: element.blurred ? "blur(8px)" : "none" }) };
+    const page = { defaultView: view };
+    const element = (classes, extra = {}) => ({ classList: classes, ownerDocument: page, children: [], ...extra });
+    const keyboardIn = (holderClasses, withBackdrop) => {
+        const holder = element(holderClasses);
+        const frame = element(["DEX", "keyboard-"], {
+            parentElement: holder,
+            __reactFiber$test: { type: "div", memoizedProps: {}, return: { type: () => null, memoizedProps: { navID: "virtual keyboard" }, return: null } },
+        });
+        holder.children = withBackdrop ? [element(["backdrop-", "shown-"], { blurred: true }), frame] : [frame];
+        const inner = element(["layout-", "DEX"], { parentElement: frame });
+        return { m_keyboardDiv: inner };
+    };
+    try {
+        internals.resetKeyboardClasses();
+        // Over a game: no backdrop beside it, nothing to hide.
+        assert.equal(internals.learnFromKeyboard(keyboardIn(["game-holder-"], false)), true);  // its class
+        assert.deepEqual(internals.keyboardBackdropHolders, []);
+        assert.equal(opacity.opacityCss(internals.findKeyboardClasses(), internals.keyboardBackdropHolders, 65), ".keyboard-{opacity:0.65 !important;}");
+
+        // Over Steam's pages: the holder learned by its first class, laid over the page's foot,
+        // all in it but the keyboard hidden.
+        assert.equal(internals.learnFromKeyboard(keyboardIn(["holder-", "upwards-"], true)), true);
+        assert.deepEqual(internals.keyboardBackdropHolders, ["holder-"]);
+        assert.equal(internals.learnFromKeyboard(keyboardIn(["holder-"], true)), false);  // known already
+        assert.equal(
+            opacity.opacityCss(["keyboard-", "desktop-"], ["holder-"], 65),
+            ".keyboard-,.desktop-{opacity:0.65 !important;}"
+                + ".holder-{position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}"
+                + ".holder->:not(.keyboard-):not(.desktop-){opacity:0 !important;}",
+        );
+
+        // Where findModule names the classes, as in Steam before, the holder is learned all the same.
+        internals.resetKeyboardClasses();
+        const named = globalThis.DFL.findModule;
+        globalThis.DFL.findModule = (filter) => { filter({ VirtualKeyboardContainer: "named-" }); return null; };
+        try {
+            assert.equal(internals.learnFromKeyboard(keyboardIn(["holder-"], true)), true);
+            assert.deepEqual(internals.findKeyboardClasses(), ["named-"]);
+            assert.deepEqual(internals.keyboardBackdropHolders, ["holder-"]);
+        }
+        finally {
+            globalThis.DFL.findModule = named;
+        }
+    }
+    finally {
+        internals.resetKeyboardClasses();
+    }
+});

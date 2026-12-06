@@ -3,7 +3,7 @@
 import { getState } from "./backend";
 import type { PanelState } from "./backend";
 import { keepPanelState, setKeepKeyboardOnEnter } from "./shared";
-import { findKeyboardClasses, keepKeyboardOpen, steamDocuments, watchKeyboardShown } from "./steam-internals";
+import { findKeyboardClasses, keepKeyboardOpen, keyboardBackdropHolders, steamDocuments, watchKeyboardShown } from "./steam-internals";
 
 export const KEYBOARD_OPACITY_MIN = 30;
 export const KEYBOARD_OPACITY_MAX = 100;
@@ -19,20 +19,45 @@ export const CONVENIENCE_RETRY_MS = 3000;
 export let opacityOffHere = false;
 export const OPACITY_STYLE_ID = "hangul-ime-keyboard-opacity";
 
+// A stylesheet link rather than a style element: Steam copies the links of its
+// own document into each window it makes, so the desktop's keyboard window, made
+// anew at each opening, has the style from the start rather than at the next
+// patchKeyboards.
+export function opacityStyleHref(css: string): string {
+    return `data:text/css,${encodeURIComponent(css)}`;
+}
+
+// The keyboard at its opacity. Over Steam's own pages, its holder takes its place
+// below the page, which Steam shrinks to the space above it: nothing would show
+// through. So there the holder lies over the page's foot instead, and the dark
+// backdrop beside the keyboard, everything else in the holder, is hidden.
+export function opacityCss(classes: string[], holders: string[], percent: number): string {
+    const keyboard = `${classes.map((name) => `.${name}`).join(",")}{opacity:${percent / 100} !important;}`;
+    if (holders.length === 0) return keyboard;
+    const others = classes.map((name) => `:not(.${name})`).join("");
+    const over = `${holders.map((name) => `.${name}`).join(",")}{position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}`;
+    return `${keyboard}${over}${holders.map((name) => `.${name}>${others}`).join(",")}{opacity:0 !important;}`;
+}
+
 export function applyKeyboardOpacity() {
     const classes = findKeyboardClasses();
     const css = opacityOffHere || keyboardOpacity >= KEYBOARD_OPACITY_MAX || classes.length === 0
         ? ""
-        : `${classes.map((name) => `.${name}`).join(",")}{opacity:${keyboardOpacity / 100} !important;}`;
+        : opacityCss(classes, keyboardBackdropHolders, keyboardOpacity);
     for (const target of steamDocuments()) {
-        let style = target.getElementById(OPACITY_STYLE_ID);
-        if (!style) {
-            if (!css) continue;
-            style = target.createElement("style");
-            style.id = OPACITY_STYLE_ID;
-            target.head.appendChild(style);
+        let link = target.getElementById(OPACITY_STYLE_ID) as HTMLLinkElement | null;
+        if (!css) {
+            link?.remove();
+            continue;
         }
-        if (style.textContent !== css) style.textContent = css;
+        if (!link) {
+            link = target.createElement("link");
+            link.rel = "stylesheet";
+            link.id = OPACITY_STYLE_ID;
+            target.head.appendChild(link);
+        }
+        const href = opacityStyleHref(css);
+        if (link.getAttribute("href") !== href) link.setAttribute("href", href);
     }
 }
 

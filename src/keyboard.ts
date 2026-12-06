@@ -1,8 +1,9 @@
 import { eventsHeard, getKeyboardMode, setKeyboardHangul } from "./backend";
 import type { KeyboardMode } from "./backend";
 import { h } from "./shared";
+import { applyKeyboardOpacity } from "./opacity";
 import { afterOneKey, keyboardModeDue, stillTyping, toggleOn, withoutCapsLock } from "./pure";
-import { keyboardShown, reactInstanceWithMethod, sendHostToggle, sendLetter, steamDocuments, typingIntoGame, watchKeyboardShown } from "./steam-internals";
+import { keyboardShown, learnFromKeyboard, reactInstanceWithMethod, sendHostToggle, sendLetter, steamDocuments, typingIntoGame, watchKeyboardShown } from "./steam-internals";
 import type { SteamKeyboard } from "./steam-internals";
 
 // The keyboard class's own methods, kept as patchKeyboardClass found them; a key as
@@ -512,6 +513,7 @@ export function findKeyboards() {
         if (!keyboard) continue;
         watchKeyboardShown(keyboard.props?.VirtualKeyboardManager);
         patchKeyboardClass(keyboard);
+        if (learnFromKeyboard(keyboard)) applyKeyboardOpacity();
         if (!keyboards.has(keyboard)) {
             keyboards.add(keyboard);
             keyboard.forceUpdate?.();
