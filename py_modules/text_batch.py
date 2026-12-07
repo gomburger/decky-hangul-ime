@@ -56,11 +56,15 @@ class TextBatch:
 
     paste    has commit(text, real_v)
     display  has show(text), where empty text takes it away
+
+    Not holding, finished text is pasted at once, as without it, and only the
+    syllable being composed shows.
     """
 
     def __init__(self, paste, display):
         self.paste = paste
         self.display = display
+        self.holding = True
         self.text = ""
         self.composing = ""
 
@@ -73,9 +77,12 @@ class TextBatch:
 
     def commit(self, text):
         # What was being composed has just become this text.
-        self.text += text
         self.composing = ""
+        if self.holding:
+            self.text += text
         self.refresh()
+        if not self.holding:
+            self.paste.commit(text)
 
     def preedit(self, text):
         self.composing = text

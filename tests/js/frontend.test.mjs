@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 
 import {
     NO_WINE_WAIT_MS, addOption, afterOneKey, batchTextDue, gameChoices, hasWineProgram, isInputRowState, isProtonTool, keyboardModeDue,
-    nextClassSearchAt, removeOption, runsWithoutWine, stillTyping, toggleOn, withLocaleOption, withoutCapsLock,
+    nextClassSearchAt, pasteMode, removeOption, runsWithoutWine, stillTyping, toggleOn, withLocaleOption, withoutCapsLock,
 } from "../../src/pure.ts";
 
 const OPTION = "XMODIFIERS=@im=hangulbridge";
@@ -216,5 +216,20 @@ describe("games to add from the library", () => {
     test("a Proton is any tool named so; none, Linux runtimes and others are not", () => {
         for (const name of ["proton_11", "proton_experimental", "Proton-GE Latest", "GE-Proton11-14-x86_64"]) assert.equal(isProtonTool(name), true, name);
         for (const name of ["", null, undefined, "steamlinuxruntime", "steamlinuxruntime_sniper", "Luxtorpeda"]) assert.equal(isProtonTool(name), false, String(name));
+    });
+});
+
+describe("paste mode", () => {
+
+    test("one of three, holding until Enter winning as in the backend", () => {
+        assert.equal(pasteMode({ paste_batch: true, paste_word: false }), "batch");
+        assert.equal(pasteMode({ paste_batch: false, paste_word: true }), "word");
+        assert.equal(pasteMode({ paste_batch: false, paste_word: false }), "char");
+        assert.equal(pasteMode({ paste_batch: true, paste_word: true }), "batch");
+    });
+
+    test("a game saved before there was a choice holds until Enter", () => {
+        assert.equal(pasteMode({}), "batch");
+        assert.equal(pasteMode(null), "batch");
     });
 });

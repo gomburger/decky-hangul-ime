@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 
 import paste_output  # noqa: E402
 import xim_daemon  # noqa: E402
+from text_overlay import TextOverlay  # noqa: E402
 from typing_session import TypingSession  # noqa: E402
 
 CONTROL, V, PLAYER_V, SPACE, WAKE = 37, 248, 55, 65, 93
@@ -396,7 +397,7 @@ class DaemonPasteTest(unittest.TestCase):
             self.press(code, True, evdev=True, state=state)
             self.press(code, False, evdev=True, state=state)
 
-    def start_batching(self):
+    def start_batching(self, batch=True, word=False, preview=False):
         shown = self.shown = []
         overlay = type("Overlay", (), {
             "show": lambda _self, text: shown.append(text), "discard_events": lambda _self: None,
@@ -404,7 +405,9 @@ class DaemonPasteTest(unittest.TestCase):
         self.daemon.overlay = self.daemon.batch_display.overlay = overlay
         self.row_file = os.path.join(tempfile.mkdtemp(), "batch-text")
         self.daemon.batch_display.path = self.row_file
-        self.daemon.paste_batch = True
+        self.daemon.paste_batch = batch
+        self.daemon.paste_word = word
+        self.daemon.paste_preview = preview
         self.daemon._set_paste(True)
         self.daemon._update_batch()
         self.daemon.server.lookup_keysym = lambda _keycode, _state: self.keysym
@@ -629,6 +632,64 @@ class DaemonPasteTest(unittest.TestCase):
         self.type_jamo([30, 37, 44, 37])  # the last vowel ends 마
         self.clock.run()
         self.assertEqual(self.pastes(), ["마"])
+
+    def test_words_are_sent_at_space_with_the_space(self):
+        self.start_batching(batch=False, word=True)
+        self.type_jamo([30, 37])
+        self.keysym = 0x20
+        self.press(57, True, evdev=True)
+        self.press(57, False, evdev=True)
+        self.clock.run()
+        self.assertEqual(self.pastes(), ["마 "])
+        self.assertNotIn(("back", 57 + xim_daemon.EVDEV_TO_X11_KEYCODE), self.log)
+        self.assertEqual(self.shown[-1], "")
+        self.type_jamo([30, 37])
+        self.clock.run()
+        self.assertEqual(self.pastes(), ["마 "])  # held again until the next space
+        self.assertTrue(self.daemon.batching)
+
+    def test_holding_until_enter_wins_over_words(self):
+        self.start_batching(batch=True, word=True)
+        self.type_jamo([30, 37])
+        self.keysym = 0x20
+        self.press(57, True, evdev=True)
+        self.clock.run()
+        self.assertEqual(self.pastes(), [])
+        self.assertEqual(self.daemon.batch.text, "마 ")
+
+    def test_preview_shows_the_syllable_and_pastes_each_at_once(self):
+        self.start_batching(batch=False, preview=True)
+        self.assertTrue(self.daemon.batching)
+        self.type_jamo([30, 37])
+        self.assertEqual(self.shown[-1], "마")
+        self.type_jamo([44, 37])  # the last vowel ends 마
+        self.clock.run()
+        self.assertEqual(self.pastes(), ["마"])
+        self.assertEqual(self.shown[-1], "카")
+        self.keysym = 0x20
+        self.press(57, True, evdev=True)
+        self.press(57, False, evdev=True)
+        self.clock.run()
+        self.assertEqual(self.pastes(), ["마", "카"])  # the space goes to the game after it
+        self.assertIn(("back", 57 + xim_daemon.EVDEV_TO_X11_KEYCODE), self.log)
+        self.assertEqual(self.shown[-1], "")
+
+    def test_without_preview_each_syllable_is_pasted_unseen(self):
+        self.start_batching(batch=False)
+        self.assertFalse(self.daemon.batching)
+        self.type_jamo([30, 37])
+        self.assertFalse(any(self.shown))
+
+    def test_switching_to_preview_sends_what_is_held(self):
+        self.start_batching()
+        self.type_jamo([30, 37, 44, 37])
+        self.daemon.paste_batch = False
+        self.daemon.paste_preview = True
+        self.daemon._update_batch()
+        self.clock.run()
+        self.assertEqual(self.pastes(), ["마카"])
+        self.assertTrue(self.daemon.batching)
+        self.assertFalse(self.daemon.batch.holding)
 
     def test_turning_batching_off_sends_what_is_held(self):
         self.start_batching()
@@ -896,6 +957,64 @@ class DaemonPasteTest(unittest.TestCase):
         self.clock.run()
         self.assertIn(("ime commit", "가"), self.log)
         self.assertFalse(any(len(e) > 1 and e[1] == "clipboard" for e in self.log))
+
+
+class OverlayWindowTest(unittest.TestCase):
+    """The overlay's window, without X: made, drawn and taken away are noted."""
+
+    def setUp(self):
+        self.timers = xim_daemon.Timers()
+        self.log = log = []
+        overlay = self.overlay = TextOverlay.__new__(TextOverlay)
+        overlay.timers = self.timers
+        overlay.text = ""
+        overlay.window = None
+        overlay.redraw_timer = overlay.hide_timer = None
+        overlay.surface = overlay.cairo = None
+        overlay._display = None
+
+        def create():
+            overlay.window = 1
+            log.append("made")
+
+        # The real _destroy_window runs, with X and cairo left out.
+        overlay._x = type("X", (), {
+            "XDestroyWindow": lambda _self, _display, _window: log.append("taken away"),
+            "XFlush": lambda _self, _display: None,
+        })()
+        overlay._c = type("Cairo", (), {
+            "cairo_destroy": lambda _self, _cairo: None,
+            "cairo_surface_destroy": lambda _self, _surface: None,
+        })()
+        overlay._create_window = create
+        overlay._draw = lambda: log.append(f"drawn {overlay.text}")
+
+    def test_the_next_syllable_at_once_keeps_the_window(self):
+        self.overlay.show("마")
+        self.overlay.show("")  # 마 pasted
+        self.overlay.show("ㅋ")  # the next being composed, from the same key
+        self.timers.run_due()
+        self.assertEqual(self.log, ["made", "drawn 마", "drawn ㅋ"])
+        self.assertIsNotNone(self.overlay.window)
+
+    def test_no_text_after_the_key_takes_the_window_away(self):
+        self.overlay.show("마")
+        self.overlay.show("")
+        self.assertIsNotNone(self.overlay.window)  # not yet
+        self.timers.run_due()
+        self.assertEqual(self.log, ["made", "drawn 마", "taken away"])
+        self.overlay.show("")  # nothing to take away
+        self.timers.run_due()
+        self.assertEqual(self.log[-1], "taken away")
+        self.assertEqual(self.log.count("taken away"), 1)
+
+    def test_taking_the_window_away_ends_the_wait(self):
+        self.overlay.show("마")
+        self.overlay.show("")
+        self.overlay._destroy_window()  # as the daemon closes
+        self.assertIsNone(self.overlay.hide_timer)
+        self.timers.run_due()
+        self.assertEqual(self.log.count("taken away"), 1)
 
 
 if __name__ == "__main__":

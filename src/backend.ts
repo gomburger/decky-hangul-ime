@@ -60,6 +60,7 @@ export const setOpacityOffOnDesktop = callable<[boolean], PanelState>("set_opaci
 export const setPaused = callable<[boolean], PanelState>("set_paused");
 export const setBackspaceHold = callable<[number], PanelState>("set_backspace_hold_ms");
 export const setSendMethod = callable<[AppId, string], PanelState>("set_send_method");
+export const setPasteMode = callable<[AppId, string], PanelState>("set_paste_mode");
 export const setPasteGap = callable<[number], PanelState>("set_paste_gap_ms");
 export const setHangulMode = callable<[boolean], PanelState>("set_hangul_mode");
 export const getKeyboardMode = callable<[], KeyboardMode>("get_keyboard_mode");

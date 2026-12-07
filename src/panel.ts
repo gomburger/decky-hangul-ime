@@ -2,11 +2,11 @@
 // convenience settings, with the focus handling Steam's controller navigation needs.
 import { ButtonItem, ConfirmModal, DialogButton, Field, Focusable, ModalRoot, PanelSection, PanelSectionRow, Router, SliderField, Toggle, findSP, showModal } from "@decky/ui";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { getState, noteLaunchOptionAdded, removeGame, setBackspaceHold, setGameEnabled, setGameInput, setGameSetting, setHangulMode, setKeepKeyboard, setOpacity, setOpacityOffOnDesktop, setPasteGap, setPaused, setSendMethod, setToggleKey, setWakeWait } from "./backend";
+import { getState, noteLaunchOptionAdded, removeGame, setBackspaceHold, setGameEnabled, setGameInput, setGameSetting, setHangulMode, setKeepKeyboard, setOpacity, setOpacityOffOnDesktop, setPasteGap, setPasteMode, setPaused, setSendMethod, setToggleKey, setWakeWait } from "./backend";
 import type { AppId, GameProcess, GameSettings, PanelState } from "./backend";
 import { modeChosenWhileClosed, setEnglishOnClose, toggleHostWhenPanelCloses } from "./keyboard";
 import { KEYBOARD_OPACITY_MAX, KEYBOARD_OPACITY_MIN, KEYBOARD_OPACITY_STEP, applyKeyboardOpacity, followOpacitySettings, setKeyboardOpacity } from "./opacity";
-import { LOCALE_OPTION, hasWineProgram, runsWithoutWine } from "./pure";
+import { LOCALE_OPTION, hasWineProgram, pasteMode, runsWithoutWine } from "./pure";
 import type { GameChoice } from "./pure";
 import { SHORTCUT_APP_TYPE, h, lastPanelState, setKeepKeyboardOnEnter, setLastPanelState } from "./shared";
 import { applyLaunchOptions, applyLocaleOption, gameStartedAt, loadedAt, protonGames, readLaunchOptions, steamDocuments, takeSteamFocus } from "./steam-internals";
@@ -25,7 +25,8 @@ interface SendMethodRowsProps {
     onHoldChange: Handler<number>;
     onEraseTextChange: Handler<boolean>;
     onPasteGapChange: Handler<number>;
-    onPasteBatchChange: Handler<boolean>;
+    onPasteModeChange: Handler<string>;
+    onPastePreviewChange: Handler<boolean>;
     onImeWakeChange: Handler<boolean>;
     onWakeWaitChange: Handler<number>;
     onEnterCommitChange: Handler<boolean>;
@@ -278,10 +279,25 @@ export const SEND_METHOD_CHOICES = [
     },
 ];
 
+// When pasted text is sent, as the picker lists them (main.py PASTE_MODES).
+export const PASTE_MODE_CHOICES = [
+    { data: "batch", label: "모아서 입력", about: ["입력한 한글을 입력줄에 모아", "Enter로 한 번에 보내요."] },
+    { data: "word", label: "단어 단위", about: ["스페이스를 누를 때마다 공백과 함께 보내요."] },
+    { data: "char", label: "한 글자씩", about: ["글자가 완성될 때마다 바로 보내요.", "붙여넣기가 느린 게임에서는 글자가 빠질 수 있어요."] },
+];
+
+export interface Choice {
+    data: string;
+    label: string;
+    about: string[];
+}
+
 // When the picker was opened, and how far the panel was scrolled then: the panel
 // built anew after it goes back there and gives focus back to the button. Kept
 // here, as the panel itself is taken down meanwhile.
 export let pickerOpenedAt = 0;
+// Which picker it was (its title), so that its own button takes focus back.
+export let pickerOpenedFor = "";
 export let pickerScrollTop: number | null = null;
 export const PICKER_RETURN_MS = 60000;
 // Steam puts focus somewhere 1 to 4 ms after the page shows; if that is not the
@@ -416,8 +432,8 @@ export function removePickerStyle() {
 
 export const PICKER_BUTTON = { padding: "8px 12px", minWidth: 0, width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" };
 
-// Each way with what it does, the one in use marked and focused first.
-export function SendMethodPicker({ closeModal, selected, onPick }: { closeModal: () => void; selected: string; onPick: (choice: string) => void }) {
+// Each choice with what it does, the one in use marked and focused first.
+export function ChoicePicker({ closeModal, title, choices, selected, onPick }: { closeModal: () => void; title: string; choices: Choice[]; selected: string; onPick: (choice: string) => void }) {
     useEffect(markModalShown, []);
     // A second check inside the picker, from when it is drawn: an early press that
     // gets past the page-level guard still picks nothing.
@@ -435,9 +451,9 @@ export function SendMethodPicker({ closeModal, selected, onPick }: { closeModal:
         if (choice !== selected) onPick(choice);
     };
     return h(ModalRoot, { className: PICKER_CLASS, closeModal: close, onCancel: close },
-        h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "8px" } }, "글자 보내는 방식"),
-        h(Focusable, { "flow-children": "vertical", style: { display: "flex", flexDirection: "column", gap: "4px" } },
-            ...SEND_METHOD_CHOICES.map((choice) => h(DialogButton, {
+        h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "8px" } }, title),
+        h(Focusable, { "flow-children": "column", style: { display: "flex", flexDirection: "column", gap: "4px" } },
+            ...choices.map((choice) => h(DialogButton, {
                 key: choice.data,
                 style: { padding: "8px 12px", minWidth: 0, width: "100%", textAlign: "left" },
                 autoFocus: choice.data === selected,
@@ -479,7 +495,7 @@ export function AddGamePicker({ closeModal, registered, onPick }: { closeModal: 
         h("div", { style: { fontSize: "12px", color: "#8b929a", marginBottom: "8px" } }, "Proton으로 실행하는 게임만 보여요."),
         games === null ? note("불러오는 중…")
             : games.length === 0 ? note("추가할 Proton 게임이 없어요.")
-            : h(Focusable, { className: GAME_LIST_CLASS, "flow-children": "vertical", style: { display: "flex", flexDirection: "column", gap: "4px" } },
+            : h(Focusable, { className: GAME_LIST_CLASS, "flow-children": "column", style: { display: "flex", flexDirection: "column", gap: "4px" } },
                 ...games.map((game, index) => h(DialogButton, {
                     key: game.appid,
                     style: { padding: "8px 12px", minWidth: 0, width: "100%", textAlign: "left", flexShrink: 0 },
@@ -518,7 +534,7 @@ export function MillisecondsStepper({ title, value, min, max, step, inUse, onCha
             })),
         h(PanelSectionRow, { key: "stepper" },
             h(Focusable, {
-                "flow-children": "horizontal",
+                "flow-children": "row",
                 style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" },
             },
                 button("-", value! - step),
@@ -537,10 +553,55 @@ export function ToggleRow({ label, value, disabled, onChange, separator }: { lab
                 h(Toggle, { value, disabled, onChange })))));
 }
 
+// A setting chosen from a list in a picker, with what the choice in use does under
+// it. A picker over the Quick Access menu hides it, and the panel is taken down and
+// built anew once it shows again; Steam then puts focus further down. The new
+// button takes it back once the menu shows.
+export function PickerRow({ title, choices, selected, disabled, onPick }: { title: string; choices: Choice[]; selected: string; disabled: boolean; onPick: Handler<string> }) {
+    const chosen = choices.find((choice) => choice.data === selected) ?? choices[0];
+    const pickerButton = useRef(null);
+    useEffect(() => {
+        if (!pickerJustClosed() || pickerOpenedFor !== title) return undefined;
+        pickerOpenedAt = 0;
+        return focusOnceShown(pickerButton.current);
+    }, []);
+    const openPicker = () => {
+        if (modalEchoed(Date.now())) return;
+        stylePicker();
+        pickerOpenedAt = Date.now();
+        pickerOpenedFor = title;
+        pickerScrollTop = findScroller(pickerButton.current)?.scrollTop ?? null;
+        guardOpenEcho();
+        showModal(h(ChoicePicker, {
+            title,
+            choices,
+            selected: chosen.data,
+            onPick: (choice: string) => onPick(choice),
+        }));
+    };
+    return h(Fragment, null,
+        h(PanelSectionRow, { key: "picker" },
+            h(Field, {
+                label: title,
+                childrenLayout: "below",
+                childrenContainerWidth: "max",
+                bottomSeparator: "none",
+            },
+                h("div", { ref: pickerButton, style: { width: "100%" } }, h(DialogButton, {
+                    style: PICKER_BUTTON,
+                    disabled,
+                    onClick: openPicker,
+                },
+                    h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, chosen.label),
+                    h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false })))))),
+        // What the chosen one does, and when it suits.
+        h(Fragment, { key: `about-${chosen.data}` }, noteRow(...chosen.about)));
+}
+
 // How the focused game gets the composition. Typing it as text and pasting are
 // toggles that exclude each other; with both off, the IME is used. The settings of
 // each show only while it is on.
-export function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldChange, onEraseTextChange, onPasteGapChange, onPasteBatchChange, onImeWakeChange, onWakeWaitChange, onEnterCommitChange }: SendMethodRowsProps) {
+export function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldChange, onEraseTextChange, onPasteGapChange, onPasteModeChange, onPastePreviewChange, onImeWakeChange, onWakeWaitChange, onEnterCommitChange }: SendMethodRowsProps) {
     const method = sendMethod(game);
     const direct = method === "direct";
     const paste = method === "paste";
@@ -565,14 +626,24 @@ export function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldC
             separator: true,
         }),
     ] : [];
+    const mode = pasteMode(game);
     const pasteSettings = paste ? [
-        h(ToggleRow, {
-            label: labelWithNote("모아서 입력", "입력한 한글을 입력줄에 모아", "Enter로 한 번에 보내요."),
-            value: Boolean(game?.paste_batch),
+        h(PickerRow, {
+            key: "pasteMode",
+            title: "붙여넣기 단위",
+            choices: PASTE_MODE_CHOICES,
+            selected: mode,
             disabled: !isEnabled,
-            onChange: onPasteBatchChange,
-            separator: true,
+            onPick: onPasteModeChange,
         }),
+        ...(mode === "char" ? [h(ToggleRow, {
+            key: "pastePreview",
+            label: labelWithNote("조합 중 글자 표시", "완성 전 글자를 입력줄에 보여 줘요."),
+            value: Boolean(game?.paste_preview),
+            disabled: !isEnabled,
+            onChange: onPastePreviewChange,
+            separator: true,
+        })] : []),
         ...MillisecondsStepper({
             title: "붙여넣기 간격",
             value: state?.paste_gap_ms,
@@ -618,44 +689,15 @@ export function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldC
             ClosingNote("입력창을 다시 열었을 때", "한글이 입력되지 않으면 늘려주세요.", `(기본값 ${WAKE_WAIT_DEFAULT_MS}ms)`),
         ] : []),
     ];
-    const chosen = SEND_METHOD_CHOICES.find((choice) => choice.data === method) ?? SEND_METHOD_CHOICES[0];
-    // A picker over the Quick Access menu hides it, and the panel is taken down and
-    // built anew once it shows again; Steam then puts focus further down. The new
-    // button takes it back once the menu shows.
-    const pickerButton = useRef(null);
-    useEffect(() => {
-        if (!pickerJustClosed()) return undefined;
-        pickerOpenedAt = 0;
-        return focusOnceShown(pickerButton.current);
-    }, []);
-    const openPicker = () => {
-        if (modalEchoed(Date.now())) return;
-        stylePicker();
-        pickerOpenedAt = Date.now();
-        pickerScrollTop = findScroller(pickerButton.current)?.scrollTop ?? null;
-        guardOpenEcho();
-        showModal(h(SendMethodPicker, {
-            selected: method,
-            onPick: (choice: string) => onMethodChange(choice),
-        }));
-    };
     return h(Fragment, null,
-        h(PanelSectionRow, { key: "method" },
-            h(Field, {
-                label: "글자 보내는 방식",
-                childrenLayout: "below",
-                childrenContainerWidth: "max",
-                bottomSeparator: "none",
-            },
-                h("div", { ref: pickerButton, style: { width: "100%" } }, h(DialogButton, {
-                    style: PICKER_BUTTON,
-                    disabled: !isEnabled,
-                    onClick: openPicker,
-                },
-                    h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, chosen.label),
-                    h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false })))))),
-        // What the chosen way does, and when it suits.
-        h(Fragment, { key: `about-${method}` }, noteRow(...chosen.about)),
+        h(PickerRow, {
+            key: "method",
+            title: "글자 보내는 방식",
+            choices: SEND_METHOD_CHOICES,
+            selected: method,
+            disabled: !isEnabled,
+            onPick: onMethodChange,
+        }),
         // Each group has a place of its own: spread side by side, the steppers' row
         // keys would clash, and React would leave rows behind.
         h(Fragment, { key: "imeSettings" }, ...imeSettings),
@@ -1034,6 +1076,16 @@ export function App() {
         }
     };
 
+    const onPasteModeChange = async (mode: string) => {
+        setMessage("");
+        try {
+            setState(await setPasteMode(appId!, mode));
+        }
+        catch (error) {
+            setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
+        }
+    };
+
     const onOptionToggle = (option: string) => async (enabled: boolean) => {
         setMessage("");
         try {
@@ -1135,7 +1187,8 @@ export function App() {
                     onHoldChange: onBackspaceHoldChange,
                     onEraseTextChange: onOptionToggle("erase_text"),
                     onPasteGapChange,
-                    onPasteBatchChange: onOptionToggle("paste_batch"),
+                    onPasteModeChange,
+                    onPastePreviewChange: onOptionToggle("paste_preview"),
                     onImeWakeChange: onOptionToggle("ime_wake"),
                     onEnterCommitChange: onOptionToggle("enter_commit"),
                     onWakeWaitChange,

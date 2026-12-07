@@ -82,7 +82,8 @@ class BackendTest(unittest.TestCase):
         read = {
             daemon.physical_file, daemon.virtual_file, daemon.direct_file, daemon.erase_text_file,
             daemon.backspace_hold_file, daemon.paste_file, daemon.paste_gap_file, daemon.toggle_keys_file,
-            daemon.wake_wait_file, daemon.ime_wake_file, daemon.paste_batch_file, daemon.batch_row_missing_file,
+            daemon.wake_wait_file, daemon.ime_wake_file, daemon.paste_batch_file, daemon.paste_word_file,
+            daemon.paste_preview_file, daemon.batch_row_missing_file,
             daemon.enter_commit_file,
         }
         self.assertEqual(read, written)
@@ -294,12 +295,47 @@ class BackendTest(unittest.TestCase):
     def test_batching_is_on_by_default_and_stays_as_set(self):
         plugin, run = self.backend.Plugin, asyncio.run
         self.assertTrue(run(plugin.set_game_enabled(plugin, "3", True))["games"]["3"]["paste_batch"])
-        run(plugin.set_game_input(plugin, "3", "paste_batch", False))
+        run(plugin.set_paste_mode(plugin, "3", "char"))
         fresh = self.backend.Bridge()
         fresh.load()
         fresh.use_account(ACCOUNT)
         self.assertFalse(fresh.games["3"]["paste_batch"])
         self.assertTrue(self.backend.clean_game({"virtual": True})["paste_batch"])
+
+    def test_paste_mode_is_one_of_three(self):
+        plugin, run = self.backend.Plugin, asyncio.run
+        run(plugin.set_game_enabled(plugin, "3", True))
+        game = run(plugin.set_paste_mode(plugin, "3", "word"))["games"]["3"]
+        self.assertTrue(game["paste_word"])
+        self.assertFalse(game["paste_batch"])
+        game = run(plugin.set_paste_mode(plugin, "3", "char"))["games"]["3"]
+        self.assertFalse(game["paste_word"] or game["paste_batch"])
+        game = run(plugin.set_paste_mode(plugin, "3", "batch"))["games"]["3"]
+        self.assertTrue(game["paste_batch"])
+        self.assertFalse(game["paste_word"])
+        with self.assertRaises(ValueError):
+            run(plugin.set_paste_mode(plugin, "3", "other"))
+        with self.assertRaises(ValueError):
+            run(plugin.set_paste_mode(plugin, "4", "word"))
+        # Saved with both on, which the plugin never does: holding until Enter wins.
+        saved = self.backend.clean_game({"paste_batch": True, "paste_word": True})
+        self.assertFalse(saved["paste_word"])
+        self.assertFalse(self.backend.clean_game({"virtual": True})["paste_preview"])
+
+    def test_the_input_row_is_used_by_each_paste_mode_that_shows_text(self):
+        plugin, bridge, run = self.backend.Plugin, self.backend.bridge, asyncio.run
+        run(plugin.set_game_enabled(plugin, "7", True))
+        bridge.in_game, bridge.active_game = True, "7"
+        run(plugin.set_send_method(plugin, "7", "paste"))
+        self.assertTrue(run(plugin.get_keyboard_mode(plugin))["batch"])
+        run(plugin.set_paste_mode(plugin, "7", "word"))
+        self.assertTrue(run(plugin.get_keyboard_mode(plugin))["batch"])
+        run(plugin.set_paste_mode(plugin, "7", "char"))
+        self.assertFalse(run(plugin.get_keyboard_mode(plugin))["batch"])
+        run(plugin.set_game_input(plugin, "7", "paste_preview", True))
+        self.assertTrue(run(plugin.get_keyboard_mode(plugin))["batch"])
+        run(plugin.set_send_method(plugin, "7", "ime"))
+        self.assertFalse(run(plugin.get_keyboard_mode(plugin))["batch"])
 
     def test_a_registered_game_always_uses_both_keyboards(self):
         plugin, run = self.backend.Plugin, asyncio.run

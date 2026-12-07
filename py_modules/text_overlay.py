@@ -3,7 +3,8 @@
 gamescope shows one window with GAMESCOPE_EXTERNAL_OVERLAY above the game, without
 giving it focus, so keys keep going to the game. That is the slot the performance
 overlay uses as well, which is hidden for as long as this window exists: it is made
-when there is text to show and destroyed as soon as there is none.
+when there is text to show and destroyed once there is none, at the end of the
+loop's turn, as the next syllable may come from the same key.
 """
 
 import ctypes
@@ -63,6 +64,7 @@ class TextOverlay:
         self.window = None
         self.surface = self.cairo = None
         self.redraw_timer = None
+        self.hide_timer = None
         self._x = ctypes.CDLL("libX11.so.6")
         self._c = ctypes.CDLL("libcairo.so.2")
         x, c, integer, string = self._x, self._c, ctypes.c_int, ctypes.c_char_p
@@ -124,8 +126,15 @@ class TextOverlay:
     def show(self, text):
         self.text = text
         if not text:
-            self._destroy_window()
+            # Taken away once this turn of the loop is over: a syllable pasted at once
+            # leaves no text only until the next one being composed comes, from the
+            # same key, and a window made anew blinks.
+            if self.window is not None and self.hide_timer is None:
+                self.hide_timer = self.timers.call_later(0, self._hide)
             return
+        if self.hide_timer:
+            self.hide_timer.cancel()
+            self.hide_timer = None
         if self.window is None:
             self._create_window()
             self.redraw_timer = self.timers.call_later(REDRAW_SECONDS, self._redraw)
@@ -137,6 +146,11 @@ class TextOverlay:
         event = ctypes.create_string_buffer(EVENT_SIZE)
         while self._x.XPending(self._display):
             self._x.XNextEvent(self._display, event)
+
+    def _hide(self):
+        self.hide_timer = None
+        if not self.text:
+            self._destroy_window()
 
     def _redraw(self):
         self.redraw_timer = None
@@ -190,6 +204,9 @@ class TextOverlay:
         self._x.XFlush(self._display)
 
     def _destroy_window(self):
+        if self.hide_timer:
+            self.hide_timer.cancel()
+            self.hide_timer = None
         if self.redraw_timer:
             self.redraw_timer.cancel()
             self.redraw_timer = None

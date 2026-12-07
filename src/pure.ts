@@ -126,3 +126,10 @@ export function gameChoices(apps: LibraryApp[], shortcutType: number, registered
 export function isProtonTool(name: string | null | undefined): boolean {
     return /proton/i.test(name ?? "");
 }
+
+// When a game's pasted text is sent (main.py PASTE_MODES). Holding until Enter wins,
+// as in the backend; a game saved before there was a choice holds until Enter.
+export function pasteMode(game: Record<string, boolean | number> | null | undefined): string {
+    if (game?.paste_batch ?? true) return "batch";
+    return game?.paste_word ? "word" : "char";
+}

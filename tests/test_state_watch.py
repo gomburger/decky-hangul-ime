@@ -59,7 +59,7 @@ class StateWatchTest(unittest.TestCase):
         self.assertEqual(self.watch.read_changes(), set())
 
     def test_every_file_the_daemon_reads_is_watched(self):
-        self.assertEqual(len(state_watch.PLUGIN_FILES), 14)
+        self.assertEqual(len(state_watch.PLUGIN_FILES), 16)
         self.assertIn(state_files.MODE_REQUEST, state_watch.PLUGIN_FILES)
         self.assertNotIn(state_files.MODE, state_watch.PLUGIN_FILES)
 

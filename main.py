@@ -25,7 +25,7 @@ if os.path.join(PLUGIN_DIR, "py_modules") not in sys.path:
     sys.path.insert(0, os.path.join(PLUGIN_DIR, "py_modules"))
 
 from state_files import (  # noqa: E402
-    BACKSPACE_HOLD_MS, BATCH_ROW_MISSING, BATCH_TEXT, DIRECT, ENTER_COMMIT, ERASE_TEXT, STEAM_PATH, GAME_OPTIONS, IME_WAKE, MODE, MODE_REQUEST, PASTE, PASTE_BATCH, PASTE_GAP_MS, PHYSICAL, TOGGLE_KEYS,
+    BACKSPACE_HOLD_MS, BATCH_ROW_MISSING, BATCH_TEXT, DIRECT, ENTER_COMMIT, ERASE_TEXT, STEAM_PATH, GAME_OPTIONS, IME_WAKE, MODE, MODE_REQUEST, PASTE, PASTE_BATCH, PASTE_GAP_MS, PASTE_PREVIEW, PASTE_WORD, PHYSICAL, TOGGLE_KEYS,
     WAKE_WAIT_MS,
     VIRTUAL, state_path,
 )
@@ -110,9 +110,12 @@ MAX_WAKE_WAIT_MS = 1000
 TOGGLE_KEY_NAMES = ("hangul", "right_alt", "shift_space")
 # How the composition reaches a game: through the IME, typed as text, or pasted.
 SEND_METHODS = {"ime": (), "direct": (DIRECT,), "paste": (PASTE,)}
+# How pasted text is held: until Enter, until Space, or not at all (set_paste_mode).
+PASTE_MODES = {"batch": (PASTE_BATCH,), "word": (PASTE_WORD,), "char": ()}
 # A game's options turned on and off one by one (set_game_input). A registered game
-# always uses both keyboards, and its send method is chosen as one (set_send_method).
-GAME_TOGGLES = (ERASE_TEXT, IME_WAKE, PASTE_BATCH, ENTER_COMMIT)
+# always uses both keyboards, and its send method and paste mode are each chosen as
+# one (set_send_method, set_paste_mode).
+GAME_TOGGLES = (ERASE_TEXT, IME_WAKE, PASTE_PREVIEW, ENTER_COMMIT)
 DEFAULT_KEYBOARD_OPACITY = 100
 MIN_KEYBOARD_OPACITY = 30
 MAX_KEYBOARD_OPACITY = 100
@@ -370,6 +373,7 @@ def clean_game(game):
         VIRTUAL: True,
         PHYSICAL: True,
         PASTE_BATCH: bool(game.get(PASTE_BATCH, True)),
+        PASTE_WORD: bool(game.get(PASTE_WORD)) and not game.get(PASTE_BATCH, True),
         **{key: bool(game.get(key, default)) for key, default in GAME_SETTINGS.items()},
         WAKE_WAIT_MS: clamp_wake_wait(game.get(WAKE_WAIT_MS, DEFAULT_WAKE_WAIT_MS)),
     }
@@ -1059,7 +1063,8 @@ def keyboard_mode():
         "active": bool(game.get(PHYSICAL)),
         "hangul": hangul_mode_on(),
         "english_on_close": bool(game.get(ENGLISH_ON_CLOSE)),
-        "batch": bool(game.get(PASTE) and game.get(PASTE_BATCH)),
+        # The input row shows text held, or the syllable being composed.
+        "batch": bool(game.get(PASTE) and (game.get(PASTE_BATCH) or game.get(PASTE_WORD) or game.get(PASTE_PREVIEW))),
         "events": events_sent(),
     }
 
@@ -1229,6 +1234,19 @@ class Plugin:
         bridge.save()
         return await asyncio.to_thread(current_state)
 
+    async def set_paste_mode(self, app_id, mode):
+        """Choose how a registered game's pasted text is held (PASTE_MODES)."""
+        if mode not in PASTE_MODES:
+            raise ValueError(f"unknown paste mode {mode}")
+        require_account()
+        game = bridge.games.get(str(app_id))
+        if game is None:
+            raise ValueError(f"game {app_id} is not registered")
+        for option in (PASTE_BATCH, PASTE_WORD):
+            game[option] = option in PASTE_MODES[mode]
+        bridge.save()
+        return await asyncio.to_thread(current_state)
+
     async def set_toggle_key(self, name, enabled):
         if name not in TOGGLE_KEY_NAMES:
             raise ValueError(f"unknown toggle key {name}")
@@ -1348,7 +1366,7 @@ class Plugin:
 # sync loop looks at once after each, rather than at its next idle look.
 WAKING_METHODS = (
     "set_account", "claim_games", "note_launch_option_added", "set_game_enabled", "set_game_input",
-    "set_send_method", "set_toggle_key", "set_wake_wait_ms", "set_paste_gap_ms", "remove_game",
+    "set_send_method", "set_paste_mode", "set_toggle_key", "set_wake_wait_ms", "set_paste_gap_ms", "remove_game",
     "set_game_setting", "set_paused", "set_backspace_hold_ms", "set_batch_row_missing", "notify_change",
 )
 

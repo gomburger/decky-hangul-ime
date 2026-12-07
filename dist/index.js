@@ -40,6 +40,7 @@ const setOpacityOffOnDesktop = callable("set_opacity_off_on_desktop");
 const setPaused = callable("set_paused");
 const setBackspaceHold = callable("set_backspace_hold_ms");
 const setSendMethod = callable("set_send_method");
+const setPasteMode = callable("set_paste_mode");
 const setPasteGap = callable("set_paste_gap_ms");
 const setHangulMode = callable("set_hangul_mode");
 const getKeyboardMode = callable("get_keyboard_mode");
@@ -198,6 +199,13 @@ function gameChoices(apps, shortcutType, registered) {
 function isProtonTool(name) {
     return /proton/i.test(name ?? "");
 }
+// When a game's pasted text is sent (main.py PASTE_MODES). Holding until Enter wins,
+// as in the backend; a game saved before there was a choice holds until Enter.
+function pasteMode(game) {
+    if (game?.paste_batch ?? true)
+        return "batch";
+    return game?.paste_word ? "word" : "char";
+}
 
 // Where the plugin reaches into Steam and Decky beyond their public API, and what
 // happens when a Steam update breaks each: the place to look first after one.
@@ -220,7 +228,8 @@ function isProtonTool(name) {
 //   navID "virtual keyboard" (learnFromKeyboard, called by findKeyboards in
 //   keyboard.ts), and the first opening shows Steam's own opacity for a moment.
 //   The holder of the frame and its dark backdrop over Steam's pages is learned so
-//   too (learnKeyboardBackdrop): not found, the backdrop shows through the keyboard.
+//   too (learnKeyboardBackdrop), only where it holds nothing else: not found, the
+//   backdrop shows through the keyboard.
 // - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
 // - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
 //   panel.ts): no app, and
@@ -361,7 +370,10 @@ function findKeyboardClasses() {
 // Over Steam's own pages the frame sits in a holder beside a dark, blurred backdrop
 // (the one with a backdrop-filter): the opacity style hides it, as it would show
 // through the keyboard. Its holder is learned from an open keyboard in every Steam,
-// by its first class, the one it always has.
+// by its first class, the one it always has. Only a holder of the frame and
+// backdrops alone: over a game the frame can sit straight in the window's root,
+// beside the blurred layers of menus and dialogs and the page itself, all of which
+// the style would hide.
 const KEYBOARD_NAV_ID = "virtual keyboard";
 let keyboardClassesLearned = false;
 let keyboardBackdropHolders = [];
@@ -405,7 +417,8 @@ function learnKeyboardBackdrop(frame) {
     if (!holder || !view || !name || keyboardBackdropHolders.includes(name))
         return false;
     const blurred = (element) => !["", "none"].includes(view.getComputedStyle(element).backdropFilter ?? "");
-    if (!Array.from(holder.children).some((element) => element !== frame && blurred(element)))
+    const others = Array.from(holder.children).filter((element) => element !== frame);
+    if (others.length === 0 || !others.every(blurred))
         return false;
     keyboardBackdropHolders = [...keyboardBackdropHolders, name];
     return true;
@@ -2052,10 +2065,18 @@ const SEND_METHOD_CHOICES = [
         about: ["IME로 한글 입력이 안 되는 게임에서 써요.", "클립보드에 글자를 올려 Ctrl+V로 입력해요.", "Ctrl+V가 되는 게임이면 대부분 쓸 수 있어요."],
     },
 ];
+// When pasted text is sent, as the picker lists them (main.py PASTE_MODES).
+const PASTE_MODE_CHOICES = [
+    { data: "batch", label: "모아서 입력", about: ["입력한 한글을 입력줄에 모아", "Enter로 한 번에 보내요."] },
+    { data: "word", label: "단어 단위", about: ["스페이스를 누를 때마다 공백과 함께 보내요."] },
+    { data: "char", label: "한 글자씩", about: ["글자가 완성될 때마다 바로 보내요.", "붙여넣기가 느린 게임에서는 글자가 빠질 수 있어요."] },
+];
 // When the picker was opened, and how far the panel was scrolled then: the panel
 // built anew after it goes back there and gives focus back to the button. Kept
 // here, as the panel itself is taken down meanwhile.
 let pickerOpenedAt = 0;
+// Which picker it was (its title), so that its own button takes focus back.
+let pickerOpenedFor = "";
 let pickerScrollTop = null;
 const PICKER_RETURN_MS = 60000;
 // Steam puts focus somewhere 1 to 4 ms after the page shows; if that is not the
@@ -2187,8 +2208,8 @@ function removePickerStyle() {
         target.getElementById(PICKER_STYLE_ID)?.remove();
 }
 const PICKER_BUTTON = { padding: "8px 12px", minWidth: 0, width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" };
-// Each way with what it does, the one in use marked and focused first.
-function SendMethodPicker({ closeModal, selected, onPick }) {
+// Each choice with what it does, the one in use marked and focused first.
+function ChoicePicker({ closeModal, title, choices, selected, onPick }) {
     SP_REACT.useEffect(markModalShown, []);
     // A second check inside the picker, from when it is drawn: an early press that
     // gets past the page-level guard still picks nothing.
@@ -2207,7 +2228,7 @@ function SendMethodPicker({ closeModal, selected, onPick }) {
         if (choice !== selected)
             onPick(choice);
     };
-    return h(DFL.ModalRoot, { className: PICKER_CLASS, closeModal: close, onCancel: close }, h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "8px" } }, "글자 보내는 방식"), h(DFL.Focusable, { "flow-children": "vertical", style: { display: "flex", flexDirection: "column", gap: "4px" } }, ...SEND_METHOD_CHOICES.map((choice) => h(DFL.DialogButton, {
+    return h(DFL.ModalRoot, { className: PICKER_CLASS, closeModal: close, onCancel: close }, h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "8px" } }, title), h(DFL.Focusable, { "flow-children": "column", style: { display: "flex", flexDirection: "column", gap: "4px" } }, ...choices.map((choice) => h(DFL.DialogButton, {
         key: choice.data,
         style: { padding: "8px 12px", minWidth: 0, width: "100%", textAlign: "left" },
         autoFocus: choice.data === selected,
@@ -2245,7 +2266,7 @@ function AddGamePicker({ closeModal, registered, onPick }) {
     const note = (text) => h("div", { style: { fontSize: "14px", color: "#8b929a", padding: "8px 0" } }, text);
     return h(DFL.ModalRoot, { className: `${PICKER_CLASS} ${GAME_PICKER_CLASS}`, closeModal: close, onCancel: close }, h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "4px" } }, "게임 추가"), h("div", { style: { fontSize: "12px", color: "#8b929a", marginBottom: "8px" } }, "Proton으로 실행하는 게임만 보여요."), games === null ? note("불러오는 중…")
         : games.length === 0 ? note("추가할 Proton 게임이 없어요.")
-            : h(DFL.Focusable, { className: GAME_LIST_CLASS, "flow-children": "vertical", style: { display: "flex", flexDirection: "column", gap: "4px" } }, ...games.map((game, index) => h(DFL.DialogButton, {
+            : h(DFL.Focusable, { className: GAME_LIST_CLASS, "flow-children": "column", style: { display: "flex", flexDirection: "column", gap: "4px" } }, ...games.map((game, index) => h(DFL.DialogButton, {
                 key: game.appid,
                 style: { padding: "8px 12px", minWidth: 0, width: "100%", textAlign: "left", flexShrink: 0 },
                 autoFocus: index === 0,
@@ -2277,7 +2298,7 @@ function MillisecondsStepper({ title, value, min, max, step, inUse, onChange }) 
             bottomSeparator: "none",
         })),
         h(DFL.PanelSectionRow, { key: "stepper" }, h(DFL.Focusable, {
-            "flow-children": "horizontal",
+            "flow-children": "row",
             style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" },
         }, button("-", value - step), h("div", {
             style: { width: "64px", textAlign: "center", fontSize: "16px", color: inUse ? undefined : "#8b929a" },
@@ -2288,10 +2309,51 @@ function MillisecondsStepper({ title, value, min, max, step, inUse, onChange }) 
 function ToggleRow({ label, value, disabled, onChange, separator }) {
     return h(DFL.PanelSectionRow, null, h(DFL.Field, { label, bottomSeparator: separator ? "standard" : "none", ...VALUE_COLUMN }, columnValue(h("div", { style: { position: "relative", left: "3px" } }, h(DFL.Toggle, { value, disabled, onChange })))));
 }
+// A setting chosen from a list in a picker, with what the choice in use does under
+// it. A picker over the Quick Access menu hides it, and the panel is taken down and
+// built anew once it shows again; Steam then puts focus further down. The new
+// button takes it back once the menu shows.
+function PickerRow({ title, choices, selected, disabled, onPick }) {
+    const chosen = choices.find((choice) => choice.data === selected) ?? choices[0];
+    const pickerButton = SP_REACT.useRef(null);
+    SP_REACT.useEffect(() => {
+        if (!pickerJustClosed() || pickerOpenedFor !== title)
+            return undefined;
+        pickerOpenedAt = 0;
+        return focusOnceShown(pickerButton.current);
+    }, []);
+    const openPicker = () => {
+        if (modalEchoed(Date.now()))
+            return;
+        stylePicker();
+        pickerOpenedAt = Date.now();
+        pickerOpenedFor = title;
+        pickerScrollTop = findScroller(pickerButton.current)?.scrollTop ?? null;
+        guardOpenEcho();
+        DFL.showModal(h(ChoicePicker, {
+            title,
+            choices,
+            selected: chosen.data,
+            onPick: (choice) => onPick(choice),
+        }));
+    };
+    return h(SP_REACT.Fragment, null, h(DFL.PanelSectionRow, { key: "picker" }, h(DFL.Field, {
+        label: title,
+        childrenLayout: "below",
+        childrenContainerWidth: "max",
+        bottomSeparator: "none",
+    }, h("div", { ref: pickerButton, style: { width: "100%" } }, h(DFL.DialogButton, {
+        style: PICKER_BUTTON,
+        disabled,
+        onClick: openPicker,
+    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, chosen.label), h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false })))))), 
+    // What the chosen one does, and when it suits.
+    h(SP_REACT.Fragment, { key: `about-${chosen.data}` }, noteRow(...chosen.about)));
+}
 // How the focused game gets the composition. Typing it as text and pasting are
 // toggles that exclude each other; with both off, the IME is used. The settings of
 // each show only while it is on.
-function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldChange, onEraseTextChange, onPasteGapChange, onPasteBatchChange, onImeWakeChange, onWakeWaitChange, onEnterCommitChange }) {
+function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldChange, onEraseTextChange, onPasteGapChange, onPasteModeChange, onPastePreviewChange, onImeWakeChange, onWakeWaitChange, onEnterCommitChange }) {
     const method = sendMethod(game);
     const direct = method === "direct";
     const paste = method === "paste";
@@ -2316,14 +2378,24 @@ function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldChange, 
             separator: true,
         }),
     ] : [];
+    const mode = pasteMode(game);
     const pasteSettings = paste ? [
-        h(ToggleRow, {
-            label: labelWithNote("모아서 입력", "입력한 한글을 입력줄에 모아", "Enter로 한 번에 보내요."),
-            value: Boolean(game?.paste_batch),
+        h(PickerRow, {
+            key: "pasteMode",
+            title: "붙여넣기 단위",
+            choices: PASTE_MODE_CHOICES,
+            selected: mode,
             disabled: !isEnabled,
-            onChange: onPasteBatchChange,
-            separator: true,
+            onPick: onPasteModeChange,
         }),
+        ...(mode === "char" ? [h(ToggleRow, {
+                key: "pastePreview",
+                label: labelWithNote("조합 중 글자 표시", "완성 전 글자를 입력줄에 보여 줘요."),
+                value: Boolean(game?.paste_preview),
+                disabled: !isEnabled,
+                onChange: onPastePreviewChange,
+                separator: true,
+            })] : []),
         ...MillisecondsStepper({
             title: "붙여넣기 간격",
             value: state?.paste_gap_ms,
@@ -2369,41 +2441,14 @@ function SendMethodRows({ state, game, isEnabled, onMethodChange, onHoldChange, 
             ClosingNote("입력창을 다시 열었을 때", "한글이 입력되지 않으면 늘려주세요.", `(기본값 ${WAKE_WAIT_DEFAULT_MS}ms)`),
         ] : []),
     ];
-    const chosen = SEND_METHOD_CHOICES.find((choice) => choice.data === method) ?? SEND_METHOD_CHOICES[0];
-    // A picker over the Quick Access menu hides it, and the panel is taken down and
-    // built anew once it shows again; Steam then puts focus further down. The new
-    // button takes it back once the menu shows.
-    const pickerButton = SP_REACT.useRef(null);
-    SP_REACT.useEffect(() => {
-        if (!pickerJustClosed())
-            return undefined;
-        pickerOpenedAt = 0;
-        return focusOnceShown(pickerButton.current);
-    }, []);
-    const openPicker = () => {
-        if (modalEchoed(Date.now()))
-            return;
-        stylePicker();
-        pickerOpenedAt = Date.now();
-        pickerScrollTop = findScroller(pickerButton.current)?.scrollTop ?? null;
-        guardOpenEcho();
-        DFL.showModal(h(SendMethodPicker, {
-            selected: method,
-            onPick: (choice) => onMethodChange(choice),
-        }));
-    };
-    return h(SP_REACT.Fragment, null, h(DFL.PanelSectionRow, { key: "method" }, h(DFL.Field, {
-        label: "글자 보내는 방식",
-        childrenLayout: "below",
-        childrenContainerWidth: "max",
-        bottomSeparator: "none",
-    }, h("div", { ref: pickerButton, style: { width: "100%" } }, h(DFL.DialogButton, {
-        style: PICKER_BUTTON,
+    return h(SP_REACT.Fragment, null, h(PickerRow, {
+        key: "method",
+        title: "글자 보내는 방식",
+        choices: SEND_METHOD_CHOICES,
+        selected: method,
         disabled: !isEnabled,
-        onClick: openPicker,
-    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, chosen.label), h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false })))))), 
-    // What the chosen way does, and when it suits.
-    h(SP_REACT.Fragment, { key: `about-${method}` }, noteRow(...chosen.about)), 
+        onPick: onMethodChange,
+    }), 
     // Each group has a place of its own: spread side by side, the steppers' row
     // keys would clash, and React would leave rows behind.
     h(SP_REACT.Fragment, { key: "imeSettings" }, ...imeSettings), h(SP_REACT.Fragment, { key: "directSettings" }, ...directSettings), h(SP_REACT.Fragment, { key: "pasteSettings" }, ...pasteSettings), h(SP_REACT.Fragment, { key: "wakeSettings" }, ...(paste ? [] : wakeSettings)));
@@ -2738,6 +2783,15 @@ function App() {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
         }
     };
+    const onPasteModeChange = async (mode) => {
+        setMessage("");
+        try {
+            setState(await setPasteMode(appId, mode));
+        }
+        catch (error) {
+            setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
+        }
+    };
     const onOptionToggle = (option) => async (enabled) => {
         setMessage("");
         try {
@@ -2811,7 +2865,8 @@ function App() {
             onHoldChange: onBackspaceHoldChange,
             onEraseTextChange: onOptionToggle("erase_text"),
             onPasteGapChange,
-            onPasteBatchChange: onOptionToggle("paste_batch"),
+            onPasteModeChange,
+            onPastePreviewChange: onOptionToggle("paste_preview"),
             onImeWakeChange: onOptionToggle("ime_wake"),
             onEnterCommitChange: onOptionToggle("enter_commit"),
             onWakeWaitChange,

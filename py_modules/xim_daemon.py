@@ -72,6 +72,7 @@ TOGGLE_RELEASE_GIVE_UP_SECONDS = 1.0
 # release goes elsewhere: shorter than a quick second press.
 TOGGLE_KEY_LOOK_SECONDS = 0.02
 FIRST_PRINTABLE_KEYSYM, LAST_PRINTABLE_KEYSYM = 0x20, 0x7E
+SPACE_KEYSYM = 0x20
 # The wake key goes this long after Enter at least: before, the field opened by
 # Enter does not take the key yet.
 ENTER_SETTLE_SECONDS = 0.5
@@ -372,6 +373,8 @@ class Daemon:
         self.batch = None  # the text held until sent
         self.batch_display = None
         self.paste_batch = False
+        self.paste_word = False
+        self.paste_preview = False
         self.batch_row_missing = False
         self.was_steam_typing = False
         if self.paste_output and STEAM_DISPLAY:
@@ -401,6 +404,8 @@ class Daemon:
         self.backspace_hold_file = path(state_files.BACKSPACE_HOLD_MS)
         self.paste_file = path(state_files.PASTE)
         self.paste_batch_file = path(state_files.PASTE_BATCH)
+        self.paste_word_file = path(state_files.PASTE_WORD)
+        self.paste_preview_file = path(state_files.PASTE_PREVIEW)
         self.batch_row_missing_file = path(state_files.BATCH_ROW_MISSING)
         self.steam_path_file = path(state_files.STEAM_PATH)
         self.steam_path = None
@@ -543,6 +548,8 @@ class Daemon:
             self._steam_typing_changed()
         self._set_paste(read_flag(self.paste_file))
         self.paste_batch = read_flag(self.paste_batch_file)
+        self.paste_word = read_flag(self.paste_word_file)
+        self.paste_preview = read_flag(self.paste_preview_file)
         self.batch_row_missing = read_flag(self.batch_row_missing_file)
         self._update_batch()
         self._set_direct(read_flag(self.direct_file))
@@ -597,16 +604,29 @@ class Daemon:
             self.session.drop_composing()
             self.batch.clear()
 
+    @property
+    def holding_words(self):
+        """Whether held text goes at Space, with the space, rather than at Enter."""
+        return self.paste_word and not self.paste_batch
+
     def _update_batch(self):
         """Hold typed text, where that is wanted and there is a place to show it.
         Where there is none, text is pasted as it is typed. Closing the Steam
-        keyboard sends what is held, as the typing is over."""
+        keyboard sends what is held, as the typing is over. Pasting each syllable
+        at once, the batch only shows the one being composed, if wanted."""
         steam_typing = self.steam_typing
         keyboard_closed = self.was_steam_typing and not steam_typing
         moved = self.was_steam_typing != steam_typing
         self.was_steam_typing = steam_typing
         shown = not self.batch_row_missing if steam_typing else self.overlay is not None
-        use = self.batch is not None and self.paste_batch and self.output is self.paste_output and shown
+        holding = self.paste_batch or self.paste_word
+        if self.batch is not None and self.batch.holding != holding:
+            if self.batching:
+                self.session.finish()
+                self.batch.flush()
+            self.batch.holding = holding
+        wanted = holding or self.paste_preview
+        use = self.batch is not None and wanted and self.output is self.paste_output and shown
         if use == self.batching:
             if self.batching and keyboard_closed:
                 self.session.finish()
@@ -623,8 +643,9 @@ class Daemon:
 
     def _batch_key(self, keycode, code, state, keysym):
         """Handle a key that edits the held text, returning whether it did. Before
-        the first jamo nothing is held, and such keys go to the game as usual."""
-        if self.batch.empty and self.session.composer.empty:
+        the first jamo nothing is held, and such keys go to the game as usual. Nor
+        is anything when the batch only shows the syllable being composed."""
+        if not self.batch.holding or (self.batch.empty and self.session.composer.empty):
             return False
         if state & OTHER_MODIFIERS:
             return False
@@ -643,6 +664,8 @@ class Daemon:
         if keysym and FIRST_PRINTABLE_KEYSYM <= keysym <= LAST_PRINTABLE_KEYSYM:
             self.session.finish()
             self.batch.commit(chr(keysym))
+            if keysym == SPACE_KEYSYM and self.holding_words:
+                self.batch.flush()  # the word, with the space after it
             return True
         return False
 

@@ -19,7 +19,8 @@
 //   navID "virtual keyboard" (learnFromKeyboard, called by findKeyboards in
 //   keyboard.ts), and the first opening shows Steam's own opacity for a moment.
 //   The holder of the frame and its dark backdrop over Steam's pages is learned so
-//   too (learnKeyboardBackdrop): not found, the backdrop shows through the keyboard.
+//   too (learnKeyboardBackdrop), only where it holds nothing else: not found, the
+//   backdrop shows through the keyboard.
 // - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
 // - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
 //   panel.ts): no app, and
@@ -179,7 +180,10 @@ export function findKeyboardClasses(): string[] {
 // Over Steam's own pages the frame sits in a holder beside a dark, blurred backdrop
 // (the one with a backdrop-filter): the opacity style hides it, as it would show
 // through the keyboard. Its holder is learned from an open keyboard in every Steam,
-// by its first class, the one it always has.
+// by its first class, the one it always has. Only a holder of the frame and
+// backdrops alone: over a game the frame can sit straight in the window's root,
+// beside the blurred layers of menus and dialogs and the page itself, all of which
+// the style would hide.
 export const KEYBOARD_NAV_ID = "virtual keyboard";
 export let keyboardClassesLearned = false;
 export let keyboardBackdropHolders: string[] = [];
@@ -221,7 +225,8 @@ export function learnKeyboardBackdrop(frame: Element): boolean {
     const name = holder?.classList?.[0];
     if (!holder || !view || !name || keyboardBackdropHolders.includes(name)) return false;
     const blurred = (element: Element) => !["", "none"].includes(view.getComputedStyle(element).backdropFilter ?? "");
-    if (!Array.from(holder.children).some((element) => element !== frame && blurred(element))) return false;
+    const others = Array.from(holder.children).filter((element) => element !== frame);
+    if (others.length === 0 || !others.every(blurred)) return false;
     keyboardBackdropHolders = [...keyboardBackdropHolders, name];
     return true;
 }

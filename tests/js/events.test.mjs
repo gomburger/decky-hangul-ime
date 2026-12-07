@@ -1028,6 +1028,15 @@ test("over Steam's own pages the keyboard lies over the page, its dark backdrop 
         assert.equal(internals.learnFromKeyboard(keyboardIn(["holder-", "upwards-"], true)), true);
         assert.deepEqual(internals.keyboardBackdropHolders, ["holder-"]);
         assert.equal(internals.learnFromKeyboard(keyboardIn(["holder-"], true)), false);  // known already
+
+        // Over a game in the new Steam the frame sits straight in the window's root,
+        // beside the blurred layers of dialogs and the page: not a holder, as the
+        // style would hide the page and every dialog.
+        const root = keyboardIn(["root-"], true);
+        const rootHolder = root.m_keyboardDiv.parentElement.parentElement;
+        rootHolder.children = [...rootHolder.children, element(["page-"]), element(["footer-"], { blurred: true })];
+        assert.equal(internals.learnFromKeyboard(root), false);
+        assert.deepEqual(internals.keyboardBackdropHolders, ["holder-"]);
         assert.equal(
             opacity.opacityCss(["keyboard-", "desktop-"], ["holder-"], 65),
             ".keyboard-,.desktop-{opacity:0.65 !important;}"
