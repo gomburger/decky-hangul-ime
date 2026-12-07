@@ -24,6 +24,12 @@ export let batchText: string | null = null;
 export let batchTextAskedAt = 0;
 // Told it changed, or not asked for yet: asked for at the next look.
 export let batchTextChanged = true;
+// The greatest number seen, told of a change or answered with its text (main.py
+// next_seq): a change told, or an answer read, before it is dropped. An answer read
+// after the last change told has its text, and is not asked for again. Without a
+// number, as from a backend that numbers none, an answer to an ask sent before a
+// change told is dropped, and an event is taken.
+export let batchTextSeq = -Infinity;
 // Looks that found no keyboard typing into the game: an answer to an ask sent
 // before one is not kept.
 export let batchTextClosings = 0;
@@ -149,10 +155,13 @@ export function followBatchText() {
     batchTextAskedAt = Date.now();
     const closings = batchTextClosings;
     getBatchText()
-        .then((text) => {
-            // Told it changed since: older than what the next ask gets.
-            if (closings !== batchTextClosings || batchTextChanged) return;
-            batchText = text;
+        .then((answer) => {
+            if (closings !== batchTextClosings) return;
+            // Read before a change told since: older than what the next ask gets.
+            if (answer.seq === undefined ? batchTextChanged : answer.seq < batchTextSeq) return;
+            batchTextSeq = answer.seq ?? batchTextSeq;
+            batchTextChanged = false;
+            batchText = answer.text;
             const shown = rowWanted(keyboard, atTop);
             if (shown !== null) setInputRow(row, shown);
         })
@@ -164,7 +173,10 @@ export function followBatchText() {
 }
 
 // The backend tells the text changed: asked for at once, not at the next look.
-export function batchTextTold() {
+// Not a change older than the text the row has, or than one told already.
+export function batchTextTold(seq?: number) {
+    if (seq !== undefined && seq < batchTextSeq) return;
+    batchTextSeq = seq ?? batchTextSeq;
     batchTextChanged = true;
     batchText = null;
     followBatchText();

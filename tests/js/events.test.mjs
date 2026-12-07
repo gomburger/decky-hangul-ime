@@ -22,6 +22,10 @@ const internals = await import("../../src/steam-internals.ts");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 // As the backend answers while it can tell of each change (main.py events_sent).
 const mode = (fields) => ({ active: true, hangul: false, english_on_close: false, batch: false, events: true, ...fields });
+// The backend's numbers (main.py next_seq), growing through the tests as through a
+// backend's life: what src/ has seen is kept from one test to the next.
+let lastSeq = 1000;
+const nextSeq = () => ++lastSeq;
 
 // A Steam keyboard open on the game, with its input row's state hook.
 function steamKeyboard() {
@@ -32,7 +36,7 @@ function steamKeyboard() {
         shown: [],  // each text set on it, in order
         queue: { dispatch: (update) => { hook.memoizedState = { ...hook.memoizedState, ...update }; hook.shown.push(update.strText); } },
     };
-    const page = { defaultView: { MutationObserver: class { observe() {} disconnect() {} }, innerHeight: 800 }, addEventListener() {} };
+    const page = { defaultView: { MutationObserver: class { observe() {} disconnect() {} }, innerHeight: 800 }, addEventListener() {}, removeEventListener() {} };
     const root = {
         isConnected: true, ownerDocument: page, querySelector: () => null, querySelectorAll: () => [],
         getBoundingClientRect: () => ({ top: 500, height: 300 }), getClientRects: () => [{}],
@@ -71,7 +75,7 @@ test("the input row's text is asked for as told, and set again at each look", as
     const steam = steamKeyboard();
     keyboard.keyboards.add(steam);
     let held = "가나";
-    api.answers.get_batch_text = () => Promise.resolve(held);
+    api.answers.get_batch_text = () => Promise.resolve({ text: held });
     const asks = () => api.asked.filter((name) => name === "get_batch_text").length;
     const before = asks();
 
@@ -107,12 +111,12 @@ test("the input row's text is asked for as told, and set again at each look", as
     api.answers.get_batch_text = () => new Promise((resolve) => { last = resolve; });
     row.followBatchText();  // the old ask is still on its way: none sent yet
     assert.equal(asks(), before + 3);
-    late("가나다라");  // the answer to it comes now
+    late({ seq: nextSeq(), text: "가나다라" });  // the answer to it comes now: newer, but from before the closing
     await settle();
     assert.equal(asks(), before + 4);  // asked anew
     assert.equal(steam.hook.memoizedState.strText, "");
 
-    last("");
+    last({ text: "" });
     await settle();
     keyboard.keyboards.delete(steam);
     delete api.answers.get_batch_text;
@@ -122,7 +126,7 @@ test("going to English, the row is not set again, nor from an answer older than 
     keyboard.keyboardModeTold(mode({ batch: true, hangul: true }));
     const steam = steamKeyboard();
     keyboard.keyboards.add(steam);
-    api.answers.get_batch_text = () => Promise.resolve("가나");
+    api.answers.get_batch_text = () => Promise.resolve({ text: "가나" });
     row.batchTextTold();
     await settle();
     assert.equal(steam.hook.memoizedState.strText, "가나");
@@ -134,23 +138,25 @@ test("going to English, the row is not set again, nor from an answer older than 
     steam.hook.shown.length = 0;
     row.followBatchText();
     await settle();
-    // Told it was sent while an ask is on its way: that ask's answer is older.
+    // Told it was sent while an ask is on its way: that ask's answer is older, by its number.
     let older;
     api.answers.get_batch_text = () => new Promise((resolve) => { older = resolve; });
-    row.batchTextTold();
-    api.answers.get_batch_text = () => Promise.resolve("");
-    row.batchTextTold();
-    older("가나");
+    row.batchTextTold(nextSeq());
+    let read = nextSeq();  // as the ask reads the text, before it was sent
+    api.answers.get_batch_text = () => Promise.resolve({ seq: nextSeq(), text: "" });
+    row.batchTextTold(nextSeq());
+    older({ seq: read, text: "가나" });
     await settle();
     keyboard.keyboardState(steam).toEnglish = false;
     row.followBatchText();
     await settle();
     // The same out of a switch.
     api.answers.get_batch_text = () => new Promise((resolve) => { older = resolve; });
-    row.batchTextTold();
-    api.answers.get_batch_text = () => Promise.resolve("");
-    row.batchTextTold();
-    older("가나");
+    row.batchTextTold(nextSeq());
+    read = nextSeq();
+    api.answers.get_batch_text = () => Promise.resolve({ seq: nextSeq(), text: "" });
+    row.batchTextTold(nextSeq());
+    older({ seq: read, text: "가나" });
     await settle();
     assert.deepEqual(steam.hook.shown.filter((text) => text), []);  // never shown again
     steam.manager.IsShowingVirtualKeyboard.Value = false;
@@ -551,7 +557,7 @@ async function askedOnTheTimers(t, told) {
     t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
     const modeAsks = () => api.asked.filter((name) => name === "get_keyboard_mode").length;
     const textAsks = () => api.asked.filter((name) => name === "get_batch_text").length;
-    api.answers.get_batch_text = () => Promise.resolve("가");
+    api.answers.get_batch_text = () => Promise.resolve({ text: "가" });
     keyboard.keyboardModeTold(told({ active: true, batch: true }));
     const steam = steamKeyboard();
     keyboard.keyboards.add(steam);
@@ -591,7 +597,7 @@ async function askedOnTheTimers(t, told) {
 
 test("told of changes, the row's text and the mode are asked for only now and then, idle every 30 s", async (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
-    api.answers.get_batch_text = () => Promise.resolve("가");
+    api.answers.get_batch_text = () => Promise.resolve({ text: "가" });
     keyboard.keyboardModeTold(mode({ active: true, batch: true }));
     const steam = steamKeyboard();
     keyboard.keyboards.add(steam);
@@ -653,22 +659,110 @@ test("with no events in this Decky, as in its API 1, they are asked for on the t
 });
 
 test("an answer to an ask does not undo a mode told of while it was on its way", async () => {
-    keyboard.keyboardModeTold(mode({ hangul: false }));
+    keyboard.keyboardModeTold(mode({ hangul: false, seq: nextSeq() }));
     let answer;
     api.answers.get_keyboard_mode = () => new Promise((resolve) => { answer = resolve; });
     keyboard.askKeyboardMode();
-    keyboard.keyboardModeTold(mode({ hangul: true }));  // a physical keyboard's switch
-    answer(mode({ hangul: false }));  // read before it
+    const read = nextSeq();  // as the backend reads the mode for the answer
+    const told = mode({ hangul: true, seq: nextSeq() });  // a physical keyboard's switch
+    keyboard.keyboardModeTold(told);
+    answer(mode({ hangul: false, seq: read }));  // read before it
     await settle();
-    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: true }));
+    assert.deepEqual(keyboard.keyboardMode, told);
 
     // Told of nothing meanwhile: the answer is taken.
     keyboard.askKeyboardMode();
-    answer(mode({ hangul: false, english_on_close: true }));
+    const newer = mode({ hangul: false, english_on_close: true, seq: nextSeq() });
+    answer(newer);
     await settle();
-    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: false, english_on_close: true }));
+    assert.deepEqual(keyboard.keyboardMode, newer);
     delete api.answers.get_keyboard_mode;
     keyboard.keyboardModeTold(mode({ active: false }));
+});
+
+test("of modes told or answered out of order, the newest stays, and one without a number is taken", async () => {
+    // Two asks on their way, answered the other way round.
+    const answers = [];
+    api.answers.get_keyboard_mode = () => new Promise((resolve) => { answers.push(resolve); });
+    keyboard.askKeyboardMode();
+    const first = nextSeq();
+    keyboard.askKeyboardMode();
+    const second = mode({ hangul: true, seq: nextSeq() });
+    answers[1](second);
+    answers[0](mode({ hangul: false, seq: first }));
+    await settle();
+    assert.deepEqual(keyboard.keyboardMode, second);
+    delete api.answers.get_keyboard_mode;
+
+    // Two events, the other way round.
+    const earlier = nextSeq();
+    const later = mode({ hangul: false, batch: true, seq: nextSeq() });
+    keyboard.keyboardModeTold(later);
+    keyboard.keyboardModeTold(mode({ hangul: true, seq: earlier }));
+    assert.deepEqual(keyboard.keyboardMode, later);
+
+    // From a backend that numbers none: taken, told or answered.
+    keyboard.keyboardModeTold(mode({ hangul: true }));
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: true }));
+    api.answers.get_keyboard_mode = () => Promise.resolve(mode({ hangul: false }));
+    keyboard.askKeyboardMode();
+    await settle();
+    assert.deepEqual(keyboard.keyboardMode, mode({ hangul: false }));
+    delete api.answers.get_keyboard_mode;
+    keyboard.keyboardModeTold(mode({ active: false }));
+});
+
+test("an answer for the row newer than the last change told is taken without asking again, an older one asked for anew", async () => {
+    keyboard.keyboardModeTold(mode({ batch: true }));
+    const steam = steamKeyboard();
+    keyboard.keyboards.add(steam);
+    const asks = () => api.asked.filter((name) => name === "get_batch_text").length;
+    const answers = [];
+    api.answers.get_batch_text = () => new Promise((resolve) => { answers.push(resolve); });
+    try {
+        row.batchTextTold(nextSeq());
+        const before = asks();
+        // Told again while the ask is on its way, which reads after that change.
+        row.batchTextTold(nextSeq());
+        answers.shift()({ seq: nextSeq(), text: "가나" });
+        await settle();
+        assert.equal(asks(), before);  // it has the change: not asked again
+        assert.equal(steam.hook.memoizedState.strText, "가나");
+
+        // An answer read before the last change: dropped, and asked for anew.
+        row.batchTextTold(nextSeq());
+        const read = nextSeq();
+        row.batchTextTold(nextSeq());
+        answers.shift()({ seq: read, text: "가" });
+        await settle();
+        assert.equal(asks(), before + 2);
+        assert.notEqual(steam.hook.memoizedState.strText, "가");
+        answers.shift()({ seq: nextSeq(), text: "가나다" });
+        await settle();
+        assert.equal(steam.hook.memoizedState.strText, "가나다");
+
+        // A change told older than the text the row has: nothing to ask.
+        row.batchTextTold(read);
+        await settle();
+        assert.equal(asks(), before + 2);
+        assert.equal(steam.hook.memoizedState.strText, "가나다");
+
+        // Closed with an ask on its way: its answer is dropped, however new.
+        row.batchTextTold(nextSeq());
+        steam.manager.IsShowingVirtualKeyboard.Value = false;
+        row.followBatchText();
+        answers.shift()({ seq: nextSeq(), text: "가나다라" });
+        await settle();
+        assert.equal(row.batchText, null);
+        assert.notEqual(steam.hook.memoizedState.strText, "가나다라");
+    }
+    finally {
+        steam.manager.IsShowingVirtualKeyboard.Value = false;
+        keyboard.updateKeyboards();
+        keyboard.keyboards.delete(steam);
+        delete api.answers.get_batch_text;
+        keyboard.keyboardModeTold(mode({ active: false }));
+    }
 });
 
 test("where the keyboard is comes from Steam's setting, measured only without it", () => {
@@ -720,7 +814,7 @@ test("at the top the row stays, empty, as the keyboard opens and as it goes to E
     row.followBatchText();  // just opened: nothing asked for has come yet
     assert.deepEqual(steam.hook.shown, [" "]);
 
-    answer("가");
+    answer({ text: "가" });
     await settle();
     assert.deepEqual(steam.hook.shown, [" ", "가"]);
     // The globe key: going to English, what is held is not shown again, but the row stays.
@@ -736,7 +830,7 @@ test("at the top the row stays, empty, as the keyboard opens and as it goes to E
     steam.hook.shown.length = 0;
     row.batchTextTold();
     assert.deepEqual(steam.hook.shown, []);
-    answer("");
+    answer({ text: "" });
     await settle();
     steam.manager.IsShowingVirtualKeyboard.Value = false;
     keyboard.updateKeyboards();
@@ -763,7 +857,7 @@ test("the row Steam empties is put back as the page changes, drawn at once, whil
     let drawn = 0;
     globalThis.SP_REACTDOM = { flushSync: (change) => { drawn += 1; change(); } };
     keyboard.keyboards.add(steam);
-    api.answers.get_batch_text = () => Promise.resolve("");
+    api.answers.get_batch_text = () => Promise.resolve({ text: "" });
     try {
         row.followBatchText();
         await settle();
@@ -1001,6 +1095,146 @@ test("where no style class is named, the keyboard's is learned from it as it ope
     }
 });
 
+test("what is listened to on Steam's pages is listened to once, and taken off as the plugin unloads", () => {
+    // A page that keeps its listeners as a browser does: one for each type, function and capture.
+    const steamPage = () => {
+        const listening = [];
+        const at = (type, listener, capture) => listening.findIndex(
+            (entry) => entry.type === type && entry.listener === listener && entry.capture === Boolean(capture));
+        return {
+            defaultView: { MutationObserver: class { observe() {} disconnect() {} } },
+            visibilityState: "visible",
+            addEventListener: (type, listener, capture) => {
+                if (at(type, listener, capture) < 0) listening.push({ type, listener, capture: Boolean(capture) });
+            },
+            removeEventListener: (type, listener, capture) => {
+                const found = at(type, listener, capture);
+                if (found >= 0) listening.splice(found, 1);
+            },
+            types: () => listening.map((entry) => entry.type).sort(),
+        };
+    };
+    const page = steamPage();
+    const root = { ownerDocument: page };
+    keyboard.watchFocusMoves(page);
+    keyboard.watchStickClick(root);
+    keyboard.toggleHostWhenPanelCloses(page);
+    keyboard.toggleHostWhenPanelCloses(page);  // pressed twice: nothing owed
+    // Again, as at each look: no second listener.
+    keyboard.watchFocusMoves(page);
+    keyboard.watchStickClick(root);
+    assert.deepEqual(page.types(), ["focusin", "touchstart", "vgp_onbuttondown", "vgp_onbuttonup", "visibilitychange"]);
+
+    // A window closed meanwhile, as the desktop keyboard's at each closing, is forgotten.
+    const closed = steamPage();
+    keyboard.watchFocusMoves(closed);
+    closed.defaultView = null;
+    keyboard.watchFocusMoves(steamPage());
+    assert.equal(keyboard.listeningOn(closed, "focus moves"), false);
+
+    // Unloaded: none is left on the page, and a page is listened to anew after.
+    keyboard.unlistenPages();
+    assert.deepEqual(page.types(), []);
+    assert.equal(keyboard.pageListeners.size, 0);
+    keyboard.watchFocusMoves(page);
+    assert.deepEqual(page.types(), ["focusin"]);
+    keyboard.unlistenPages();
+});
+
+test("a field the keyboard over a Steam page would hide gives the page back Steam's own layout until it closes", async () => {
+    const opacity = await import("../../src/opacity.ts");
+    const pure = await import("../../src/pure.ts");
+    assert.equal(pure.fieldUnderKeyboard(500, 480), true);
+    assert.equal(pure.fieldUnderKeyboard(480, 480), false);
+
+    const attributes = new Set();
+    const root = {
+        hasAttribute: (name) => attributes.has(name),
+        setAttribute: (name) => attributes.add(name),
+        removeAttribute: (name) => attributes.delete(name),
+    };
+    let styled = true;
+    const scrolled = [];
+    const page = {
+        documentElement: root,
+        getElementById: (id) => (styled && id === opacity.OPACITY_STYLE_ID ? {} : null),
+        defaultView: { getComputedStyle: (element) => ({ backdropFilter: element.blurred ? "blur(8px)" : "none" }), requestAnimationFrame: (draw) => draw() },
+        activeElement: null,
+    };
+    root.ownerDocument = page;
+    const holder = { classList: ["holder-"], ownerDocument: page, getBoundingClientRect: () => ({ bottom: 800 }) };
+    const frame = {
+        classList: ["keyboard-"], ownerDocument: page, parentElement: holder, offsetHeight: 300,
+        __reactFiber$test: { type: "div", memoizedProps: {}, return: { type: () => null, memoizedProps: { navID: "virtual keyboard" }, return: null } },
+    };
+    holder.children = [{ classList: ["backdrop-"], blurred: true }, frame];
+    const inner = { classList: ["layout-"], ownerDocument: page, parentElement: frame, isConnected: true };
+    const steam = { m_keyboardDiv: inner };
+    const field = (bottom) => ({ tagName: "INPUT", getBoundingClientRect: () => ({ bottom }), scrollIntoView: () => scrolled.push(bottom) });
+    const savedDocument = globalThis.document;
+    globalThis.document = page;
+    try {
+        internals.resetKeyboardClasses();
+        assert.equal(internals.learnFromKeyboard(steam), true);
+        assert.deepEqual(internals.keyboardBackdropHolders, ["holder-"]);
+        const pageAbove = () => attributes.has(opacity.PAGE_ABOVE_KEYBOARD_ATTRIBUTE);
+
+        // A field at the top, as a search field: the keyboard lies over the page.
+        page.activeElement = field(100);
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), false);
+
+        // A field at the foot, below the keyboard's top (800 - 300): Steam's own layout, the field in sight.
+        page.activeElement = field(560);
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), true);
+        assert.deepEqual(scrolled, [560]);
+
+        // Kept while the keyboard is open, whichever field has focus.
+        page.activeElement = field(100);
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), true);
+
+        // Closed: the next opening lies over the page again.
+        opacity.fitPagesToKeyboards([]);
+        assert.equal(pageAbove(), false);
+
+        // Not where the style is off, as at full opacity, or nothing has focus.
+        page.activeElement = field(560);
+        styled = false;
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), false);
+        styled = true;
+        page.activeElement = null;
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), false);
+
+        // A web page with the keys, as the store's: what holds it has focus, and reaches
+        // below the keyboard's top. Steam's own layout, or the page would hide the
+        // keyboard; not scrolled, as it is no field of Steam's.
+        scrolled.length = 0;
+        const view = (bottom) => ({ tagName: "DIV", getBoundingClientRect: () => ({ bottom }), scrollIntoView: () => scrolled.push(bottom) });
+        page.activeElement = view(800);
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), true);
+        assert.deepEqual(scrolled, []);
+        opacity.fitPagesToKeyboards([]);
+        page.activeElement = view(300);  // above the keyboard: it lies over the page
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), false);
+
+        // Over a game, where no holder was learned, nothing is measured.
+        page.activeElement = field(560);
+        internals.resetKeyboardClasses();
+        opacity.fitPagesToKeyboards([steam]);
+        assert.equal(pageAbove(), false);
+    }
+    finally {
+        globalThis.document = savedDocument;
+        internals.resetKeyboardClasses();
+    }
+});
+
 test("over Steam's own pages the keyboard lies over the page, its dark backdrop hidden, with its opacity", async () => {
     const opacity = await import("../../src/opacity.ts");
     const view = { getComputedStyle: (element) => ({ backdropFilter: element.blurred ? "blur(8px)" : "none" }) };
@@ -1040,9 +1274,18 @@ test("over Steam's own pages the keyboard lies over the page, its dark backdrop 
         assert.equal(
             opacity.opacityCss(["keyboard-", "desktop-"], ["holder-"], 65),
             ".keyboard-,.desktop-{opacity:0.65 !important;}"
-                + ".holder-{position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}"
-                + ".holder->:not(.keyboard-):not(.desktop-){opacity:0 !important;}",
+                + ":root:not([data-hangul-ime-page-above-keyboard]) .holder-:has(>.keyboard-,>.desktop-){position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}"
+                + ":root:not([data-hangul-ime-page-above-keyboard]) .holder-:has(>.keyboard-,>.desktop-)>:not(.keyboard-):not(.desktop-){opacity:0 !important;}",
         );
+
+        // The holder's class may be another element's too, as a dialog's or the page's:
+        // every selector naming a holder asks for the keyboard's frame as its own child,
+        // so an element of that class without it is neither moved nor emptied.
+        const css = opacity.opacityCss(["keyboard-", "desktop-"], ["holder-", "other-"], 65);
+        const selectors = [...css.matchAll(/([^{}]+)\{[^}]*\}/g)].flatMap(([, list]) => list.split(/,(?![^(]*\))/));
+        const naming = selectors.filter((selector) => /\.(holder|other)-/.test(selector));
+        assert.equal(naming.length, 4);
+        for (const selector of naming) assert.match(selector, /\.(holder|other)-:has\(>\.keyboard-,>\.desktop-\)/);
 
         // Where findModule names the classes, as in Steam before, the holder is learned all the same.
         internals.resetKeyboardClasses();

@@ -4,11 +4,11 @@ import { definePlugin } from "@decky/api";
 import { BATCH_TEXT_EVENT, KEYBOARD_MODE_EVENT, claimGames, listen, notifyChange, setAccount } from "./backend";
 import type { KeyboardMode } from "./backend";
 import { batchTextTold, followBatchText, unwatchPages } from "./batch-row";
-import { BATCH_TEXT_POLL_MS, KEYBOARD_MODE_POLL_MS, followKeyboardMode, hideHangul, keyboardModeTold, keyboardShowing, keyboards, restoreHostToggleKeys, stopOpeningLooks, unpatchKeyboardClasses, unwatchKeyboards } from "./keyboard";
+import { BATCH_TEXT_POLL_MS, KEYBOARD_MODE_POLL_MS, fitPages, followKeyboardMode, hideHangul, keyboardModeTold, keyboardShowing, keyboards, restoreHostToggleKeys, stopOpeningLooks, unlistenPages, unpatchKeyboardClasses, unwatchKeyboards } from "./keyboard";
 import { convenienceTimer, loadConvenienceSettings, patchKeyboards, removeKeyboardOpacity } from "./opacity";
 import { ACCOUNT_RETRY_MS, App, FIRST_SHORTCUT_APP_ID, XIM_OPTION_SET, isLoggedInSteamId, removePickerStyle } from "./panel";
 import { h } from "./shared";
-import { followSteamEvents, onKeyboardShown, readLaunchOptions, resetKeyboardClasses, restoreKeyboards, unwatchKeyboardShown } from "./steam-internals";
+import { followSteamEvents, onKeyboardHidden, onKeyboardShown, readLaunchOptions, resetKeyboardClasses, restoreKeyboards, unwatchKeyboardShown } from "./steam-internals";
 
 let accountReporting = false;
 let accountTimer: any = null;  // a timer handle, or null before it starts
@@ -49,13 +49,14 @@ export default definePlugin(() => {
     // Loaded again, as after Steam restarts: the backend may be waiting for a wake.
     notifyChange().catch(() => {});
     onKeyboardShown(keyboardShowing);
+    onKeyboardHidden(fitPages);
     patchKeyboards();
     const timer = setInterval(patchKeyboards, 3000);
     const keyboardTimer = setInterval(followKeyboardMode, KEYBOARD_MODE_POLL_MS);
     const batchTextTimer = setInterval(followBatchText, BATCH_TEXT_POLL_MS);
     const stopListening = [
         listen<[KeyboardMode]>(KEYBOARD_MODE_EVENT, keyboardModeTold),
-        listen<[]>(BATCH_TEXT_EVENT, batchTextTold),
+        listen<[number?]>(BATCH_TEXT_EVENT, (seq) => batchTextTold(seq)),
     ];
     accountTimer = setInterval(reportAccount, ACCOUNT_RETRY_MS);
     reportAccount();
@@ -77,6 +78,7 @@ export default definePlugin(() => {
             stopOpeningLooks();
             clearInterval(batchTextTimer);
             unwatchPages();
+            unlistenPages();
             for (const stop of stopListening) stop();
             clearInterval(accountTimer);
             restoreKeyboardLook();

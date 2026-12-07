@@ -42,6 +42,14 @@ export interface KeyboardMode {
     remote?: boolean;
     // Whether the backend can tell of each change (main.py events_sent).
     events?: boolean;
+    // A number that only grows (main.py next_seq): the newer of two has the greater.
+    seq?: number;
+}
+
+// The text held for the input row, numbered as the mode is.
+export interface BatchText {
+    seq?: number;
+    text: string;
 }
 
 export type AppId = string | number;
@@ -69,12 +77,12 @@ export const noteHostToggle = callable<[], void>("note_host_toggle");
 export const notifyChange = callable<[], void>("notify_change");
 export const setAccount = callable<[string], string[]>("set_account");
 export const claimGames = callable<[string[]], PanelState>("claim_games");
-export const getBatchText = callable<[], string>("get_batch_text");
+export const getBatchText = callable<[], BatchText>("get_batch_text");
 export const setBatchRowMissing = callable<[boolean], void>("set_batch_row_missing");
 
 // Events the backend sends as what they tell of changes (main.py has the same names):
 // the keyboard mode, as getKeyboardMode answers, and that the input row's text
-// changed, without the text, which getBatchText then gives.
+// changed, with only its number, the text then asked for with getBatchText.
 export const KEYBOARD_MODE_EVENT = "keyboard_mode";
 export const BATCH_TEXT_EVENT = "batch_text_changed";
 // Decky's API 1 has no events: there, everything is asked for on timers. Where it

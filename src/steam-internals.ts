@@ -51,7 +51,12 @@
 // - VirtualKeyboardManager.IsShowingVirtualKeyboard (keyboardShown,
 //   watchKeyboardShown, which tells keyboardShowing in keyboard.ts through
 //   onKeyboardShown): without Value, whether it shows is read from its element;
-//   without Subscribe, an opening is found by the next 500 ms look.
+//   without Subscribe, an opening is found by the next 500 ms look, and a closing
+//   gives the page back its overlaid keyboard (fitPagesToKeyboards in opacity.ts)
+//   at that look too.
+// - The holder's layout over Steam's pages (measureFieldBelowKeyboard): the frame
+//   no longer the holder's child, nothing is measured, and the keyboard lies over
+//   the page's foot as before, a low field hidden behind it.
 // - VirtualKeyboardManager.m_ActiveElementProps, m_fnVROnTextEnteredOverride
 //   (typingIntoGame): what tells the game apart from Steam's own text fields. If
 //   they change, either the keyboard stays Steam's own in games, or this plugin's
@@ -231,6 +236,41 @@ export function learnKeyboardBackdrop(frame: Element): boolean {
     return true;
 }
 
+// Over Steam's pages, where the opacity style lays the keyboard's holder over the
+// page's foot (opacityCss), the element with focus in its window and where it and
+// the keyboard are: the foot of the element, and the keyboard's top as the holder's
+// foot less the frame's height, which a sliding frame keeps as it moves. The element
+// is a text field of Steam's own, or what holds a web page, as the store's, whose
+// own field has the keys: Steam fits that page above the keyboard only as it shrinks
+// its own, and lays the page over the keyboard otherwise. Null where the keyboard is
+// not in a holder learned, nothing there has focus, or the frame has no height yet.
+export interface FieldBelowKeyboard {
+    page: Document;
+    field: HTMLElement;
+    textField: boolean;
+    fieldBottom: number;
+    keyboardTop: number;
+}
+
+export function measureFieldBelowKeyboard(keyboard: SteamKeyboard): FieldBelowKeyboard | null {
+    const inner: Element | undefined = keyboard?.m_keyboardDiv;
+    const frame = inner?.isConnected ? keyboardFrame(inner) as HTMLElement | null : null;
+    const holder = frame?.parentElement;
+    const page = frame?.ownerDocument;
+    if (!frame || !holder || !page || !keyboardBackdropHolders.includes(holder.classList?.[0])) return null;
+    const field = page.activeElement as HTMLElement | null;
+    if (!field) return null;
+    const height = frame.offsetHeight;
+    if (!height) return null;
+    return {
+        page,
+        field,
+        textField: Boolean(field.isContentEditable || ["INPUT", "TEXTAREA"].includes(field.tagName)),
+        fieldBottom: field.getBoundingClientRect().bottom,
+        keyboardTop: holder.getBoundingClientRect().bottom - height,
+    };
+}
+
 // Whether a component between this element and the element above it has the navID.
 export function madeUnderNavId(element: Element, navId: string): boolean {
     const fiberKey = Object.keys(element).find((key) => key.startsWith("__reactFiber$"));
@@ -336,12 +376,17 @@ export const keyboardShowWatches = new Map<KeyboardManager, { Unsubscribe?: () =
 
 // Steam tells as its keyboard opens, sooner than the next look finds it. Without
 // that, as in a Steam that no longer tells it, the looks alone find it.
-// What to do as a keyboard opens: told by the module that keeps the keyboard, as
-// this one imports none of the plugin's own behaviour.
+// What to do as a keyboard opens, and closes: told by the modules that keep the
+// keyboard, as this one imports none of the plugin's own behaviour.
 export let keyboardShownHandler = () => {};
+export let keyboardHiddenHandler = () => {};
 
 export function onKeyboardShown(handler: () => void) {
     keyboardShownHandler = handler;
+}
+
+export function onKeyboardHidden(handler: () => void) {
+    keyboardHiddenHandler = handler;
 }
 
 export function watchKeyboardShown(manager: KeyboardManager) {
@@ -350,6 +395,7 @@ export function watchKeyboardShown(manager: KeyboardManager) {
     try {
         subscription = manager.IsShowingVirtualKeyboard?.Subscribe?.((shown: boolean) => {
             if (shown) keyboardShownHandler();
+            else keyboardHiddenHandler();
         }) ?? null;
     }
     catch {

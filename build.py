@@ -3,7 +3,8 @@
 
 Runs the tests, the frontend's too where Node is installed, checks that
 dist/ is what src/ builds to, where the build tools are installed, and that
-it parses in Steam's own engine when Steam is reachable, then writes decky-hangul-ime-<version>.zip, version from
+it parses in Steam's own engine when Steam is reachable, as does the keyboard
+opacity style's choice of elements, then writes decky-hangul-ime-<version>.zip, version from
 package.json, to the folder above the project, and checks that every file in the
 zip matches its source. `build.py DIR` writes to DIR instead.
 """
@@ -30,6 +31,29 @@ CEF_EVAL = ROOT / "tools" / "cef_eval.py"
 # The helper's VERSION this needs: 2 reads the expression from stdin. An older one
 # would take "-" as the expression, and the check would pass as Steam not reached.
 CEF_EVAL_VERSION = 2
+# Prints the keyboard opacity style as src/ makes it (check_opacity_selectors).
+OPACITY_CSS = ROOT / "tools" / "opacity_css.mjs"
+# A page as Steam's, to try that style on: a holder with the keyboard and its
+# backdrop; one of the same class without the keyboard, as a dialog or the page may
+# have it; and one with the keyboard deeper down. Which element each rule picks,
+# then none of the holder's once the page is back above the keyboard.
+OPACITY_PROBE = """(() => {
+  const d = document.implementation.createHTMLDocument("probe");
+  d.body.innerHTML = '<div id=holder class="holder- a"><div id=backdrop class="backdrop-"></div><div id=keyboard class="kb1- x"></div></div>'
+    + '<div id=other class="holder- a"><div id=dialog class="dialog-"></div><div id=page class="page-"></div></div>'
+    + '<div id=deep class="holder-"><div id=wrap><div id=inner class="kb2-"></div></div><div id=beside></div></div>';
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(%s);
+  const ids = [...d.querySelectorAll("[id]")].map((element) => element.id);
+  const picked = () => [...sheet.cssRules].map((rule) => ids.filter((id) => d.getElementById(id).matches(rule.selectorText)));
+  const over = picked();
+  d.documentElement.setAttribute("data-hangul-ime-page-above-keyboard", "");
+  return JSON.stringify({ over, above: picked() });
+})()"""
+OPACITY_EXPECTED = {
+    "over": [["keyboard", "inner"], ["holder"], ["backdrop"]],
+    "above": [["keyboard", "inner"], [], []],
+}
 
 
 def run_tests():
@@ -126,6 +150,35 @@ def check_script():
         print("parse check: skipped, Steam not reachable")
 
 
+def check_opacity_selectors():
+    """Try the keyboard opacity style in Steam's engine: the holder it moves and
+    empties is only one with the keyboard's frame as its own child (:has), never
+    another element of its class, as a dialog or the page."""
+    node = shutil.which("node")
+    if not node or not CEF_EVAL.exists():
+        print("opacity selector check: skipped, " + ("no node" if not node else "no CEF helper"))
+        return
+    css = subprocess.run([node, str(OPACITY_CSS)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    if css.returncode:
+        sys.exit(f"opacity selector check: could not make the style:\n{css.stderr}")
+    result = subprocess.run(
+        [sys.executable, str(CEF_EVAL), "SharedJSContext", "-"],
+        input=OPACITY_PROBE % json.dumps(css.stdout), capture_output=True, text=True,
+    )
+    # The helper fails where Steam is not reached. Reached, it prints what the probe
+    # returned, or the error it threw: that is a failure, not a skip.
+    if result.returncode or not result.stdout.strip():
+        print("opacity selector check: skipped, Steam not reachable")
+        return
+    try:
+        picked = json.loads(json.loads(result.stdout))
+    except (ValueError, TypeError):
+        sys.exit(f"opacity selector check failed: {result.stdout.strip()}")
+    if picked != OPACITY_EXPECTED:
+        sys.exit(f"opacity selector check failed: picked {picked}, expected {OPACITY_EXPECTED}")
+    print("opacity selector check: ok")
+
+
 def remove_caches():
     for cache in ROOT.rglob("__pycache__"):
         shutil.rmtree(cache)
@@ -156,6 +209,7 @@ def main():
     check_frontend_build()
     run_js_tests()
     check_script()
+    check_opacity_selectors()
     remove_caches()
     OUT.mkdir(exist_ok=True)
     versioned = OUT / f"{NAME}-{version}.zip"

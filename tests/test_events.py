@@ -90,6 +90,8 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(modes, [("keyboard_mode", False, False), ("keyboard_mode", True, False),
                                  ("keyboard_mode", True, True)])
         self.assertEqual(self.decky.threads, {self.loop_thread})  # emit ran on the loop
+        numbers = [mode["seq"] for _event, mode in self.decky.sent]
+        self.assertEqual(numbers, sorted(set(numbers)))  # each with a greater number
 
     def test_each_sync_tells_the_mode_it_leaves(self):
         plugin, bridge, backend = self.backend.Plugin, self.bridge, self.backend
@@ -128,7 +130,110 @@ class EventsTest(unittest.TestCase):
             await self.published(backend.publish_batch_text)
 
         self.on_loop(steps)
-        self.assertEqual(self.decky.sent, [("batch_text_changed",)] * 3)
+        # Only a number, growing, with each change: the text is asked for.
+        self.assertEqual([event for event, *_ in self.decky.sent], ["batch_text_changed"] * 3)
+        numbers = [args for _event, *args in self.decky.sent]
+        self.assertTrue(all(len(args) == 1 and isinstance(args[0], int) for args in numbers))
+        self.assertEqual(numbers, sorted(numbers))
+        self.assertEqual(asyncio.run(self.backend.Plugin.get_batch_text(self.backend.Plugin))["text"], "")
+
+    def test_an_answer_has_its_number_and_the_text(self):
+        plugin = self.backend.Plugin
+        write(self.path(state_files.BATCH_TEXT), "가나")
+        first = asyncio.run(plugin.get_batch_text(plugin))
+        second = asyncio.run(plugin.get_batch_text(plugin))
+        self.assertEqual((first["text"], second["text"]), ("가나", "가나"))
+        self.assertLess(first["seq"], second["seq"])
+        mode = asyncio.run(plugin.get_keyboard_mode(plugin))
+        self.assertLess(second["seq"], mode["seq"])  # one count for both
+
+    def test_the_same_value_goes_once_though_its_number_differs(self):
+        backend = self.backend
+
+        async def steps():
+            for _ in range(3):
+                await self.published(backend.publish_keyboard_mode)
+                await self.published(backend.publish_batch_text)
+
+        self.on_loop(steps)
+        self.assertEqual(sorted(event for event, *_ in self.decky.sent), ["batch_text_changed", "keyboard_mode"])
+
+    def test_numbers_follow_the_order_values_are_read_in_across_threads(self):
+        """A thread that read first, and is held before it numbers what it read, still
+        gets the smaller number: the other thread's read waits for it (seq_lock)."""
+        backend = self.backend
+        reads = []
+        first_read = threading.Event()
+        second_done = threading.Event()
+        real = backend.hangul_mode_on
+
+        def hangul_mode_on():
+            reads.append(threading.current_thread().name)
+            if threading.current_thread().name == "first":
+                first_read.set()
+                second_done.wait(0.3)  # the second runs meanwhile, unless it has to wait
+            return real()
+
+        backend.hangul_mode_on = hangul_mode_on
+        numbered = {}
+
+        def answer(name):
+            numbered[name] = backend.numbered_keyboard_mode()["seq"]
+            if name == "second":
+                second_done.set()
+
+        first = threading.Thread(target=answer, args=("first",), name="first")
+        second = threading.Thread(target=answer, args=("second",), name="second")
+        first.start()
+        first_read.wait(1)
+        second.start()
+        first.join(2)
+        second.join(2)
+        self.assertEqual(reads, ["first", "second"])
+        self.assertLess(numbered["first"], numbered["second"])
+
+    def test_events_go_in_the_order_values_are_read_in_across_threads(self):
+        backend = self.backend
+        first_read = threading.Event()
+        second_done = threading.Event()
+        texts = iter(["가", "가나"])
+
+        def batch_text():
+            text = next(texts)
+            if threading.current_thread().name == "first":
+                first_read.set()
+                second_done.wait(0.3)
+            return text
+
+        backend.batch_text = batch_text
+        handed = []  # what each event was for, and its number, as handed to the loop
+        send = backend.events.send
+
+        def recorded(event, value, *args):
+            handed.append((value, *args))
+            send(event, value, *args)
+
+        backend.events.send = recorded
+
+        async def steps():
+            def publish(name):
+                backend.publish_batch_text()
+                if name == "second":
+                    second_done.set()
+
+            first = threading.Thread(target=publish, args=("first",), name="first")
+            second = threading.Thread(target=publish, args=("second",), name="second")
+            first.start()
+            await asyncio.to_thread(first_read.wait, 1)
+            second.start()
+            await asyncio.to_thread(first.join, 2)
+            await asyncio.to_thread(second.join, 2)
+
+        self.on_loop(steps)
+        # The text read first has the smaller number, and its event went first.
+        self.assertEqual([text for text, _seq in handed], ["가", "가나"])
+        self.assertLess(handed[0][1], handed[1][1])
+        self.assertEqual([args[0] for _event, *args in self.decky.sent], [seq for _text, seq in handed])
 
     def test_the_watch_tells_as_a_daemon_writes(self):
         bridge, backend = self.bridge, self.backend

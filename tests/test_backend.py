@@ -129,8 +129,9 @@ class BackendTest(unittest.TestCase):
         plugin, bridge, run = self.backend.Plugin, self.backend.bridge, asyncio.run
         run(plugin.set_game_enabled(plugin, "7", True))
         bridge.in_game, bridge.active_game = True, "7"
-        self.assertEqual(run(plugin.get_keyboard_mode(plugin)),
-                         {"active": True, "hangul": False, "english_on_close": True, "batch": False, "events": False})
+        mode = run(plugin.get_keyboard_mode(plugin))
+        self.assertIsInstance(mode.pop("seq"), int)  # numbered as answered
+        self.assertEqual(mode, {"active": True, "hangul": False, "english_on_close": True, "batch": False, "events": False})
         run(plugin.set_send_method(plugin, "7", "direct"))
         self.assertTrue(run(plugin.get_keyboard_mode(plugin))["active"])  # in every mode
         bridge.in_game = False

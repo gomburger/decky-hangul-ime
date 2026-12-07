@@ -53,7 +53,7 @@ const getBatchText = callable("get_batch_text");
 const setBatchRowMissing = callable("set_batch_row_missing");
 // Events the backend sends as what they tell of changes (main.py has the same names):
 // the keyboard mode, as getKeyboardMode answers, and that the input row's text
-// changed, without the text, which getBatchText then gives.
+// changed, with only its number, the text then asked for with getBatchText.
 const KEYBOARD_MODE_EVENT = "keyboard_mode";
 const BATCH_TEXT_EVENT = "batch_text_changed";
 // Decky's API 1 has no events: there, everything is asked for on timers. Where it
@@ -206,6 +206,12 @@ function pasteMode(game) {
         return "batch";
     return game?.paste_word ? "word" : "char";
 }
+// Whether the keyboard, laid over the foot of a Steam page, would hide the element
+// with focus, a text field or what holds a web page: its foot lower than the
+// keyboard's top, in the window's pixels.
+function fieldUnderKeyboard(fieldBottom, keyboardTop) {
+    return fieldBottom > keyboardTop;
+}
 
 // Where the plugin reaches into Steam and Decky beyond their public API, and what
 // happens when a Steam update breaks each: the place to look first after one.
@@ -260,7 +266,12 @@ function pasteMode(game) {
 // - VirtualKeyboardManager.IsShowingVirtualKeyboard (keyboardShown,
 //   watchKeyboardShown, which tells keyboardShowing in keyboard.ts through
 //   onKeyboardShown): without Value, whether it shows is read from its element;
-//   without Subscribe, an opening is found by the next 500 ms look.
+//   without Subscribe, an opening is found by the next 500 ms look, and a closing
+//   gives the page back its overlaid keyboard (fitPagesToKeyboards in opacity.ts)
+//   at that look too.
+// - The holder's layout over Steam's pages (measureFieldBelowKeyboard): the frame
+//   no longer the holder's child, nothing is measured, and the keyboard lies over
+//   the page's foot as before, a low field hidden behind it.
 // - VirtualKeyboardManager.m_ActiveElementProps, m_fnVROnTextEnteredOverride
 //   (typingIntoGame): what tells the game apart from Steam's own text fields. If
 //   they change, either the keyboard stays Steam's own in games, or this plugin's
@@ -423,6 +434,27 @@ function learnKeyboardBackdrop(frame) {
     keyboardBackdropHolders = [...keyboardBackdropHolders, name];
     return true;
 }
+function measureFieldBelowKeyboard(keyboard) {
+    const inner = keyboard?.m_keyboardDiv;
+    const frame = inner?.isConnected ? keyboardFrame(inner) : null;
+    const holder = frame?.parentElement;
+    const page = frame?.ownerDocument;
+    if (!frame || !holder || !page || !keyboardBackdropHolders.includes(holder.classList?.[0]))
+        return null;
+    const field = page.activeElement;
+    if (!field)
+        return null;
+    const height = frame.offsetHeight;
+    if (!height)
+        return null;
+    return {
+        page,
+        field,
+        textField: Boolean(field.isContentEditable || ["INPUT", "TEXTAREA"].includes(field.tagName)),
+        fieldBottom: field.getBoundingClientRect().bottom,
+        keyboardTop: holder.getBoundingClientRect().bottom - height,
+    };
+}
 // Whether a component between this element and the element above it has the navID.
 function madeUnderNavId(element, navId) {
     const fiberKey = Object.keys(element).find((key) => key.startsWith("__reactFiber$"));
@@ -524,11 +556,15 @@ async function pressHostToggle() {
 const keyboardShowWatches = new Map(); // keyboard manager -> its subscription, or null
 // Steam tells as its keyboard opens, sooner than the next look finds it. Without
 // that, as in a Steam that no longer tells it, the looks alone find it.
-// What to do as a keyboard opens: told by the module that keeps the keyboard, as
-// this one imports none of the plugin's own behaviour.
+// What to do as a keyboard opens, and closes: told by the modules that keep the
+// keyboard, as this one imports none of the plugin's own behaviour.
 let keyboardShownHandler = () => { };
+let keyboardHiddenHandler = () => { };
 function onKeyboardShown(handler) {
     keyboardShownHandler = handler;
+}
+function onKeyboardHidden(handler) {
+    keyboardHiddenHandler = handler;
 }
 function watchKeyboardShown(manager) {
     if (!manager || keyboardShowWatches.has(manager))
@@ -538,6 +574,8 @@ function watchKeyboardShown(manager) {
         subscription = manager.IsShowingVirtualKeyboard?.Subscribe?.((shown) => {
             if (shown)
                 keyboardShownHandler();
+            else
+                keyboardHiddenHandler();
         }) ?? null;
     }
     catch {
@@ -781,6 +819,9 @@ const CONVENIENCE_RETRY_MS = 3000;
 // On the desktop, where that is asked for, the keyboard keeps its own opacity.
 let opacityOffHere = false;
 const OPACITY_STYLE_ID = "hangul-ime-keyboard-opacity";
+// On the root of a window whose focused element, a text field or what holds a web
+// page, the overlaid keyboard would hide.
+const PAGE_ABOVE_KEYBOARD_ATTRIBUTE = "data-hangul-ime-page-above-keyboard";
 // A stylesheet link rather than a style element: Steam copies the links of its
 // own document into each window it makes, so the desktop's keyboard window, made
 // anew at each opening, has the style from the start rather than at the next
@@ -791,14 +832,53 @@ function opacityStyleHref(css) {
 // The keyboard at its opacity. Over Steam's own pages, its holder takes its place
 // below the page, which Steam shrinks to the space above it: nothing would show
 // through. So there the holder lies over the page's foot instead, and the dark
-// backdrop beside the keyboard, everything else in the holder, is hidden.
+// backdrop beside the keyboard, everything else in the holder, is hidden. Not where
+// the keyboard would hide the field typed into (fitPageToKeyboard): there Steam
+// shrinks the page as it does, the backdrop behind the keyboard.
+// The holder is learned where it held the keyboard and backdrops alone, but its class
+// may be another element's too: only one with the keyboard's frame as its own child
+// is moved and emptied, so that no other element, a dialog or the page, is hidden.
 function opacityCss(classes, holders, percent) {
     const keyboard = `${classes.map((name) => `.${name}`).join(",")}{opacity:${percent / 100} !important;}`;
     if (holders.length === 0)
         return keyboard;
     const others = classes.map((name) => `:not(.${name})`).join("");
-    const over = `${holders.map((name) => `.${name}`).join(",")}{position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}`;
-    return `${keyboard}${over}${holders.map((name) => `.${name}>${others}`).join(",")}{opacity:0 !important;}`;
+    const withKeyboard = `:has(${classes.map((name) => `>.${name}`).join(",")})`;
+    const page = `:root:not([${PAGE_ABOVE_KEYBOARD_ATTRIBUTE}]) `;
+    const holder = (name) => `${page}.${name}${withKeyboard}`;
+    const over = `${holders.map(holder).join(",")}{position:absolute !important;left:0 !important;right:0 !important;bottom:0 !important;}`;
+    return `${keyboard}${over}${holders.map((name) => `${holder(name)}>${others}`).join(",")}{opacity:0 !important;}`;
+}
+// Where the keyboard lies over a page's foot and the field with focus is below its
+// top, the page goes back to Steam's own layout, above the keyboard, and a text
+// field is brought into sight. So too where a web page has the keys, as the store's:
+// what holds it reaches below the keyboard's top, and over it would hide the
+// keyboard. Kept so until the keyboard closes, whichever field has focus meanwhile:
+// the page would jump at each move otherwise. Looked at as the keyboard opens, as
+// focus moves, and at the keyboard's looks.
+function fitPagesToKeyboards(shown) {
+    const pages = new Set(shown.map((keyboard) => keyboard.m_keyboardDiv?.ownerDocument));
+    for (const page of steamDocuments()) {
+        if (!pages.has(page))
+            page.documentElement?.removeAttribute(PAGE_ABOVE_KEYBOARD_ATTRIBUTE);
+    }
+    for (const keyboard of shown)
+        fitPageToKeyboard(keyboard);
+}
+function fitPageToKeyboard(keyboard) {
+    const root = keyboard.m_keyboardDiv?.ownerDocument?.documentElement;
+    if (!root || root.hasAttribute(PAGE_ABOVE_KEYBOARD_ATTRIBUTE))
+        return;
+    if (!root.ownerDocument.getElementById(OPACITY_STYLE_ID))
+        return;
+    const found = measureFieldBelowKeyboard(keyboard);
+    if (!found || !fieldUnderKeyboard(found.fieldBottom, found.keyboardTop))
+        return;
+    root.setAttribute(PAGE_ABOVE_KEYBOARD_ATTRIBUTE, "");
+    if (!found.textField)
+        return;
+    const field = found.field;
+    found.page.defaultView?.requestAnimationFrame?.(() => field.scrollIntoView?.({ block: "nearest" }));
 }
 function applyKeyboardOpacity() {
     const classes = findKeyboardClasses();
@@ -825,6 +905,7 @@ function applyKeyboardOpacity() {
 function removeKeyboardOpacity() {
     for (const target of steamDocuments()) {
         target.getElementById(OPACITY_STYLE_ID)?.remove();
+        target.documentElement?.removeAttribute(PAGE_ABOVE_KEYBOARD_ATTRIBUTE);
     }
 }
 function followOpacitySettings(state) {
@@ -878,7 +959,8 @@ function patchKeyboards() {
 // it may be needed, with a game using the bridge in focus, or Remote Play, or a
 // keyboard open; otherwise every 30 s. With no events, as in Decky's API 1, or where
 // the backend says it cannot send them (toldOfChanges), it is asked for at each look
-// while it may be needed, and every 5 s otherwise.
+// while it may be needed, and every 5 s otherwise. Told or answered, a mode older
+// than one taken already is dropped, by its number (newerMode).
 const KEYBOARD_MODE_POLL_MS = 500;
 // How often the input row is set again (Steam empties it as the layout changes),
 // and its text asked for where the backend does not tell of a change.
@@ -1178,22 +1260,43 @@ function pressGlobe(keyboard, own) {
 // gets no keys. Pressed twice, nothing is owed.
 const PANEL_CLOSED_WAIT_MS = 300;
 let hostToggleOwed = false;
-const owedWatched = new WeakSet();
 function toggleHostWhenPanelCloses(page) {
     hostToggleOwed = !hostToggleOwed;
-    if (!page || owedWatched.has(page))
+    if (!page || listeningOn(page, "panel closing"))
         return;
-    owedWatched.add(page);
-    page.addEventListener("visibilitychange", () => {
-        if (page.visibilityState !== "hidden" || !hostToggleOwed)
-            return;
-        hostToggleOwed = false;
-        // Not if the stream ended meanwhile: Right Alt would go to Steam itself.
-        setTimeout(() => {
-            if (keyboardMode.remote)
-                sendHostToggle();
-        }, PANEL_CLOSED_WAIT_MS);
-    });
+    listenOn(page, "panel closing", [["visibilitychange", () => {
+                if (page.visibilityState !== "hidden" || !hostToggleOwed)
+                    return;
+                hostToggleOwed = false;
+                // Not if the stream ended meanwhile: Right Alt would go to Steam itself.
+                setTimeout(() => {
+                    if (keyboardMode.remote)
+                        sendHostToggle();
+                }, PANEL_CLOSED_WAIT_MS);
+            }, false]]);
+}
+const pageListeners = new Map(); // what for -> page -> its listeners
+function listeningOn(page, purpose) {
+    return Boolean(pageListeners.get(purpose)?.has(page));
+}
+function listenOn(page, purpose, listeners) {
+    let pages = pageListeners.get(purpose);
+    if (!pages)
+        pageListeners.set(purpose, pages = new Map());
+    for (const closed of [...pages.keys()].filter((known) => !known.defaultView))
+        pages.delete(closed);
+    for (const [type, listener, capture] of listeners)
+        page.addEventListener(type, listener, capture);
+    pages.set(page, listeners);
+}
+function unlistenPages() {
+    for (const pages of pageListeners.values()) {
+        for (const [page, listeners] of pages) {
+            for (const [type, listener, capture] of listeners)
+                page.removeEventListener(type, listener, capture);
+        }
+    }
+    pageListeners.clear();
 }
 // Caps Lock shows what it does in Remote Play while Hangul shows. Steam draws the
 // label; only its text is changed, and put back afterwards.
@@ -1284,13 +1387,11 @@ function showKeyHeld(keyboard, name, held) {
 }
 // Watched on the whole page: a touch meanwhile can move the controller's focus, and
 // the release then goes to an element outside the keyboard.
-const stickWatched = new WeakSet();
 let stickHeld = false;
 function watchStickClick(root) {
     const page = root.ownerDocument;
-    if (!page || stickWatched.has(page))
+    if (!page || listeningOn(page, "stick click"))
         return;
-    stickWatched.add(page);
     // Returns whether a keyboard here shows Remote Play's Korean layout.
     const show = (held) => {
         let shown = false;
@@ -1316,16 +1417,18 @@ function watchStickClick(root) {
             pressCapsOnce();
         }
     };
-    page.addEventListener("vgp_onbuttondown", follow(true), true);
-    page.addEventListener("vgp_onbuttonup", follow(false), true);
-    // Once a touch comes in, the stick's release no longer reaches this page: the
-    // touch ends the look of it held.
-    page.addEventListener("touchstart", () => {
-        if (!stickHeld)
-            return;
-        stickHeld = false;
-        show(false);
-    }, true);
+    listenOn(page, "stick click", [
+        ["vgp_onbuttondown", follow(true), true],
+        ["vgp_onbuttonup", follow(false), true],
+        // Once a touch comes in, the stick's release no longer reaches this page: the
+        // touch ends the look of it held.
+        ["touchstart", () => {
+                if (!stickHeld)
+                    return;
+                stickHeld = false;
+                show(false);
+            }, true],
+    ]);
 }
 function showHostToggleKey(keyboard) {
     if (!hostToggleShowing(keyboard))
@@ -1404,6 +1507,7 @@ function watchKeyboard(keyboard) {
     observer.observe(root, { childList: true, subtree: true, characterData: true });
     keyboardObservers.set(root, observer);
     watchStickClick(root);
+    watchFocusMoves(root.ownerDocument);
 }
 function unwatchKeyboards() {
     for (const observer of keyboardObservers.values())
@@ -1533,9 +1637,21 @@ function setKeyboardMode(next) {
     updateKeyboards();
 }
 // The mode being switched to, while the daemon takes it; and how many switches
-// there have been, so that a poll sent before one is not taken after it.
+// there have been, so that a poll sent before one is not taken after it. A number
+// cannot tell that: the backend's mode may be newer than the switch's request and
+// still not have it.
 let hangulTarget = null;
 let modeSwitches = 0;
+// The number of the last mode taken (main.py next_seq): a mode the backend read
+// earlier, an event or an answer however late it comes, is not taken after it. One
+// without a number is taken, as from a backend that numbers none.
+let modeSeq = -Infinity;
+function newerMode(mode) {
+    if (mode.seq !== undefined && mode.seq < modeSeq)
+        return false;
+    modeSeq = mode.seq ?? modeSeq;
+    return true;
+}
 // Letters typed on the Korean layout while switching to Hangul: sent once it is on,
 // so they are composed rather than typed as English.
 let heldLetters = [];
@@ -1559,7 +1675,7 @@ async function switchHangulMode(on) {
         return; // a newer switch took over
     hangulTarget = null;
     modeSwitches += 1;
-    if (next) {
+    if (next && newerMode(next)) {
         lastHangulMode = next.hangul; // asked for here, so no layout to follow
         setKeyboardMode(next);
     }
@@ -1573,6 +1689,24 @@ async function switchHangulMode(on) {
     releaseHeldKeys();
 }
 let keyboardModeAskedAt = 0;
+// The pages a keyboard is open over, fitted to it (fitPagesToKeyboards in opacity.ts).
+function fitPages() {
+    try {
+        fitPagesToKeyboards([...keyboards].filter(keyboardShown));
+    }
+    catch {
+        /* the next look fits them */
+    }
+}
+// Focus moved with the keyboard open, as to a field lower on the page.
+function watchFocusMoves(page) {
+    if (listeningOn(page, "focus moves"))
+        return;
+    listenOn(page, "focus moves", [["focusin", () => {
+                if (keyboards.size > 0)
+                    fitPages();
+            }, true]]);
+}
 function anyKeyboardShown() {
     for (const keyboard of keyboards) {
         if (keyboardShown(keyboard))
@@ -1606,15 +1740,13 @@ function followKeyboardMode() {
     // while a switch is on its way.
     else if (keyboardModeDue(shown, active, sinceAsked) && hangulTarget === null)
         updateKeyboards();
+    fitPages();
 }
-// How many times the backend has told of the mode: an answer to an ask sent before
-// the last of them is older than what it told, as with the input row's text.
-let modeTolds = 0;
 // The mode as the backend tells it changed. Not while a switch is on its way: its
-// answer has the mode then, as an ask sent before it would.
+// answer has the mode then, as an ask sent before it would; nor its number, which
+// would drop that answer, read before an event that came first.
 function keyboardModeTold(mode) {
-    modeTolds += 1;
-    if (hangulTarget !== null)
+    if (hangulTarget !== null || !newerMode(mode))
         return;
     keyboardModeAskedAt = Date.now(); // as good as asked
     modeChangedElsewhere(mode);
@@ -1642,6 +1774,7 @@ function keyboardShowing() {
             }
             updateKeyboards();
         }
+        fitPages();
         looks += 1;
         if (!keyboardOpenForGame && looks < OPENING_LOOKS)
             openingLook = setTimeout(look, OPENING_LOOK_MS);
@@ -1657,10 +1790,9 @@ function askKeyboardMode() {
         return;
     keyboardModeAskedAt = Date.now();
     const sentAt = modeSwitches;
-    const toldAt = modeTolds;
     getKeyboardMode()
         .then((mode) => {
-        if (hangulTarget !== null || sentAt !== modeSwitches || toldAt !== modeTolds)
+        if (hangulTarget !== null || sentAt !== modeSwitches || !newerMode(mode))
             return;
         modeChangedElsewhere(mode);
         setKeyboardMode(mode);
@@ -1688,6 +1820,12 @@ let batchText = null;
 let batchTextAskedAt = 0;
 // Told it changed, or not asked for yet: asked for at the next look.
 let batchTextChanged = true;
+// The greatest number seen, told of a change or answered with its text (main.py
+// next_seq): a change told, or an answer read, before it is dropped. An answer read
+// after the last change told has its text, and is not asked for again. Without a
+// number, as from a backend that numbers none, an answer to an ask sent before a
+// change told is dropped, and an event is taken.
+let batchTextSeq = -Infinity;
 // Looks that found no keyboard typing into the game: an answer to an ask sent
 // before one is not kept.
 let batchTextClosings = 0;
@@ -1822,11 +1960,15 @@ function followBatchText() {
     batchTextAskedAt = Date.now();
     const closings = batchTextClosings;
     getBatchText()
-        .then((text) => {
-        // Told it changed since: older than what the next ask gets.
-        if (closings !== batchTextClosings || batchTextChanged)
+        .then((answer) => {
+        if (closings !== batchTextClosings)
             return;
-        batchText = text;
+        // Read before a change told since: older than what the next ask gets.
+        if (answer.seq === undefined ? batchTextChanged : answer.seq < batchTextSeq)
+            return;
+        batchTextSeq = answer.seq ?? batchTextSeq;
+        batchTextChanged = false;
+        batchText = answer.text;
         const shown = rowWanted(keyboard, atTop);
         if (shown !== null)
             setInputRow(row, shown);
@@ -1839,7 +1981,11 @@ function followBatchText() {
     });
 }
 // The backend tells the text changed: asked for at once, not at the next look.
-function batchTextTold() {
+// Not a change older than the text the row has, or than one told already.
+function batchTextTold(seq) {
+    if (seq !== undefined && seq < batchTextSeq)
+        return;
+    batchTextSeq = seq ?? batchTextSeq;
     batchTextChanged = true;
     batchText = null;
     followBatchText();
@@ -2976,13 +3122,14 @@ var index = definePlugin(() => {
     // Loaded again, as after Steam restarts: the backend may be waiting for a wake.
     notifyChange().catch(() => { });
     onKeyboardShown(keyboardShowing);
+    onKeyboardHidden(fitPages);
     patchKeyboards();
     const timer = setInterval(patchKeyboards, 3000);
     const keyboardTimer = setInterval(followKeyboardMode, KEYBOARD_MODE_POLL_MS);
     const batchTextTimer = setInterval(followBatchText, BATCH_TEXT_POLL_MS);
     const stopListening = [
         listen(KEYBOARD_MODE_EVENT, keyboardModeTold),
-        listen(BATCH_TEXT_EVENT, batchTextTold),
+        listen(BATCH_TEXT_EVENT, (seq) => batchTextTold(seq)),
     ];
     accountTimer = setInterval(reportAccount, ACCOUNT_RETRY_MS);
     reportAccount();
@@ -3004,6 +3151,7 @@ var index = definePlugin(() => {
             stopOpeningLooks();
             clearInterval(batchTextTimer);
             unwatchPages();
+            unlistenPages();
             for (const stop of stopListening)
                 stop();
             clearInterval(accountTimer);

@@ -1,7 +1,7 @@
 import { eventsHeard, getKeyboardMode, setKeyboardHangul } from "./backend";
 import type { KeyboardMode } from "./backend";
 import { h } from "./shared";
-import { applyKeyboardOpacity } from "./opacity";
+import { applyKeyboardOpacity, fitPagesToKeyboards } from "./opacity";
 import { afterOneKey, keyboardModeDue, stillTyping, toggleOn, withoutCapsLock } from "./pure";
 import { keyboardShown, learnFromKeyboard, reactInstanceWithMethod, sendHostToggle, sendLetter, steamDocuments, typingIntoGame, watchKeyboardShown } from "./steam-internals";
 import type { SteamKeyboard } from "./steam-internals";
@@ -49,7 +49,8 @@ interface KeyboardState {
 // it may be needed, with a game using the bridge in focus, or Remote Play, or a
 // keyboard open; otherwise every 30 s. With no events, as in Decky's API 1, or where
 // the backend says it cannot send them (toldOfChanges), it is asked for at each look
-// while it may be needed, and every 5 s otherwise.
+// while it may be needed, and every 5 s otherwise. Told or answered, a mode older
+// than one taken already is dropped, by its number (newerMode).
 export const KEYBOARD_MODE_POLL_MS = 500;
 // How often the input row is set again (Steam empties it as the layout changes),
 // and its text asked for where the backend does not tell of a change.
@@ -345,20 +346,47 @@ export function pressGlobe(keyboard: SteamKeyboard, own: OwnMethods) {
 // gets no keys. Pressed twice, nothing is owed.
 export const PANEL_CLOSED_WAIT_MS = 300;
 export let hostToggleOwed = false;
-export const owedWatched = new WeakSet<Document>();
 
 export function toggleHostWhenPanelCloses(page: Document | null | undefined) {
     hostToggleOwed = !hostToggleOwed;
-    if (!page || owedWatched.has(page)) return;
-    owedWatched.add(page);
-    page.addEventListener("visibilitychange", () => {
+    if (!page || listeningOn(page, "panel closing")) return;
+    listenOn(page, "panel closing", [["visibilitychange", () => {
         if (page.visibilityState !== "hidden" || !hostToggleOwed) return;
         hostToggleOwed = false;
         // Not if the stream ended meanwhile: Right Alt would go to Steam itself.
         setTimeout(() => {
             if (keyboardMode.remote) sendHostToggle();
         }, PANEL_CLOSED_WAIT_MS);
-    });
+    }, false]]);
+}
+
+// What this module listens to on Steam's pages, by what it is for: taken off as the
+// plugin unloads (unlistenPages), or a plugin loaded again, as on an update, would
+// have the old module's listeners run beside its own until Steam starts again. A
+// page whose window has closed is forgotten as another is listened to: the desktop
+// keyboard's window is made anew at each opening.
+export type PageListener = [type: string, listener: (event: any) => void, capture: boolean];
+export const pageListeners = new Map<string, Map<Document, PageListener[]>>();  // what for -> page -> its listeners
+
+export function listeningOn(page: Document, purpose: string) {
+    return Boolean(pageListeners.get(purpose)?.has(page));
+}
+
+export function listenOn(page: Document, purpose: string, listeners: PageListener[]) {
+    let pages = pageListeners.get(purpose);
+    if (!pages) pageListeners.set(purpose, pages = new Map());
+    for (const closed of [...pages.keys()].filter((known) => !known.defaultView)) pages.delete(closed);
+    for (const [type, listener, capture] of listeners) page.addEventListener(type, listener, capture);
+    pages.set(page, listeners);
+}
+
+export function unlistenPages() {
+    for (const pages of pageListeners.values()) {
+        for (const [page, listeners] of pages) {
+            for (const [type, listener, capture] of listeners) page.removeEventListener(type, listener, capture);
+        }
+    }
+    pageListeners.clear();
 }
 
 // Caps Lock shows what it does in Remote Play while Hangul shows. Steam draws the
@@ -449,13 +477,11 @@ export function showKeyHeld(keyboard: SteamKeyboard, name: string, held: boolean
 
 // Watched on the whole page: a touch meanwhile can move the controller's focus, and
 // the release then goes to an element outside the keyboard.
-export const stickWatched = new WeakSet<Document>();
 export let stickHeld = false;
 
 export function watchStickClick(root: Element) {
     const page = root.ownerDocument;
-    if (!page || stickWatched.has(page)) return;
-    stickWatched.add(page);
+    if (!page || listeningOn(page, "stick click")) return;
     // Returns whether a keyboard here shows Remote Play's Korean layout.
     const show = (held: boolean) => {
         let shown = false;
@@ -477,15 +503,17 @@ export function watchStickClick(root: Element) {
             pressCapsOnce();
         }
     };
-    page.addEventListener("vgp_onbuttondown", follow(true), true);
-    page.addEventListener("vgp_onbuttonup", follow(false), true);
-    // Once a touch comes in, the stick's release no longer reaches this page: the
-    // touch ends the look of it held.
-    page.addEventListener("touchstart", () => {
-        if (!stickHeld) return;
-        stickHeld = false;
-        show(false);
-    }, true);
+    listenOn(page, "stick click", [
+        ["vgp_onbuttondown", follow(true), true],
+        ["vgp_onbuttonup", follow(false), true],
+        // Once a touch comes in, the stick's release no longer reaches this page: the
+        // touch ends the look of it held.
+        ["touchstart", () => {
+            if (!stickHeld) return;
+            stickHeld = false;
+            show(false);
+        }, true],
+    ]);
 }
 
 export function showHostToggleKey(keyboard: SteamKeyboard) {
@@ -558,6 +586,7 @@ export function watchKeyboard(keyboard: SteamKeyboard) {
     observer.observe(root, { childList: true, subtree: true, characterData: true });
     keyboardObservers.set(root, observer);
     watchStickClick(root);
+    watchFocusMoves(root.ownerDocument);
 }
 
 export function unwatchKeyboards() {
@@ -677,9 +706,22 @@ export function setKeyboardMode(next: KeyboardMode) {
 }
 
 // The mode being switched to, while the daemon takes it; and how many switches
-// there have been, so that a poll sent before one is not taken after it.
+// there have been, so that a poll sent before one is not taken after it. A number
+// cannot tell that: the backend's mode may be newer than the switch's request and
+// still not have it.
 export let hangulTarget: boolean | null = null;
 export let modeSwitches = 0;
+
+// The number of the last mode taken (main.py next_seq): a mode the backend read
+// earlier, an event or an answer however late it comes, is not taken after it. One
+// without a number is taken, as from a backend that numbers none.
+export let modeSeq = -Infinity;
+
+export function newerMode(mode: KeyboardMode): boolean {
+    if (mode.seq !== undefined && mode.seq < modeSeq) return false;
+    modeSeq = mode.seq ?? modeSeq;
+    return true;
+}
 // Letters typed on the Korean layout while switching to Hangul: sent once it is on,
 // so they are composed rather than typed as English.
 export let heldLetters: { keyboard: SteamKeyboard; letter: string; shift: boolean }[] = [];
@@ -703,7 +745,7 @@ export async function switchHangulMode(on?: boolean) {
     if (hangulTarget !== target) return;  // a newer switch took over
     hangulTarget = null;
     modeSwitches += 1;
-    if (next) {
+    if (next && newerMode(next)) {
         lastHangulMode = next.hangul;  // asked for here, so no layout to follow
         setKeyboardMode(next);
     }
@@ -717,6 +759,24 @@ export async function switchHangulMode(on?: boolean) {
 }
 
 export let keyboardModeAskedAt = 0;
+
+// The pages a keyboard is open over, fitted to it (fitPagesToKeyboards in opacity.ts).
+export function fitPages() {
+    try {
+        fitPagesToKeyboards([...keyboards].filter(keyboardShown));
+    }
+    catch {
+        /* the next look fits them */
+    }
+}
+
+// Focus moved with the keyboard open, as to a field lower on the page.
+export function watchFocusMoves(page: Document) {
+    if (listeningOn(page, "focus moves")) return;
+    listenOn(page, "focus moves", [["focusin", () => {
+        if (keyboards.size > 0) fitPages();
+    }, true]]);
+}
 
 export function anyKeyboardShown() {
     for (const keyboard of keyboards) {
@@ -749,17 +809,14 @@ export function followKeyboardMode() {
     // look or two after Steam tells of it, its layout not there yet. As then, not
     // while a switch is on its way.
     else if (keyboardModeDue(shown, active, sinceAsked) && hangulTarget === null) updateKeyboards();
+    fitPages();
 }
 
-// How many times the backend has told of the mode: an answer to an ask sent before
-// the last of them is older than what it told, as with the input row's text.
-export let modeTolds = 0;
-
 // The mode as the backend tells it changed. Not while a switch is on its way: its
-// answer has the mode then, as an ask sent before it would.
+// answer has the mode then, as an ask sent before it would; nor its number, which
+// would drop that answer, read before an event that came first.
 export function keyboardModeTold(mode: KeyboardMode) {
-    modeTolds += 1;
-    if (hangulTarget !== null) return;
+    if (hangulTarget !== null || !newerMode(mode)) return;
     keyboardModeAskedAt = Date.now();  // as good as asked
     modeChangedElsewhere(mode);
     setKeyboardMode(mode);
@@ -788,6 +845,7 @@ export function keyboardShowing() {
             }
             updateKeyboards();
         }
+        fitPages();
         looks += 1;
         if (!keyboardOpenForGame && looks < OPENING_LOOKS) openingLook = setTimeout(look, OPENING_LOOK_MS);
     };
@@ -803,10 +861,9 @@ export function askKeyboardMode() {
     if (hangulTarget !== null) return;
     keyboardModeAskedAt = Date.now();
     const sentAt = modeSwitches;
-    const toldAt = modeTolds;
     getKeyboardMode()
         .then((mode) => {
-            if (hangulTarget !== null || sentAt !== modeSwitches || toldAt !== modeTolds) return;
+            if (hangulTarget !== null || sentAt !== modeSwitches || !newerMode(mode)) return;
             modeChangedElsewhere(mode);
             setKeyboardMode(mode);
         })

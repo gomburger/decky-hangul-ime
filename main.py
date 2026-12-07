@@ -68,7 +68,9 @@ XIM_MODIFIER = b"@im=hangulbridge"
 # tells of changes: the keyboard mode, as keyboard_mode() gives it, and that the text
 # held for the input row changed. That one carries no text: Decky's loader logs an
 # event it cannot deliver, arguments and all, so the frontend asks for the text as
-# before, and that answer is not logged.
+# before, and that answer is not logged. Each mode and each text, sent or answered,
+# has a number that only grows (next_seq), so the frontend can drop one older than
+# one it has seen, however late it comes; the event for the text carries only that.
 KEYBOARD_MODE_EVENT = "keyboard_mode"
 BATCH_TEXT_EVENT = "batch_text_changed"
 # How often to look again whether the focused game was started with the launch option.
@@ -1111,16 +1113,51 @@ class FrontendEvents:
 events = FrontendEvents()
 
 
-def publish_keyboard_mode():
-    """Tell the frontend the keyboard mode, if it changed. It reads the daemons'
+_last_seq = 0
+# Held while a value is read and numbered, and its event handed to the loop: read
+# from several threads (answers, the sync loop, the daemons' watch, the key watch),
+# a value read later always has the greater number, and its event goes later. Not
+# FrontendEvents' lock, which send takes again inside, and the event loop takes as
+# an emit is done: reading files under it would hold the loop. Taken before that
+# one, never while it is held.
+seq_lock = threading.Lock()
+
+
+def next_seq():
+    """A number that only grows, also across a restart of the backend: microseconds
+    of the monotonic clock, or one more than the last. Called with seq_lock held."""
+    global _last_seq
+    _last_seq = max(_last_seq + 1, time.monotonic_ns() // 1000)
+    return _last_seq
+
+
+def numbered_keyboard_mode():
+    """The keyboard mode with its number, as answered and sent. It reads the daemons'
     files: from a thread, not the event loop."""
-    mode = keyboard_mode()
-    events.send(KEYBOARD_MODE_EVENT, mode, mode)
+    with seq_lock:
+        return {**keyboard_mode(), "seq": next_seq()}
+
+
+def numbered_batch_text():
+    """The text held for the input row with its number, as answered."""
+    with seq_lock:
+        return {"seq": next_seq(), "text": batch_text()}
+
+
+def publish_keyboard_mode():
+    """Tell the frontend the keyboard mode, if it changed: compared without its
+    number, which differs each time. From a thread, not the event loop."""
+    with seq_lock:
+        mode = keyboard_mode()
+        events.send(KEYBOARD_MODE_EVENT, mode, {**mode, "seq": next_seq()})
 
 
 def publish_batch_text():
-    """Tell the frontend the text held for the input row changed, not what it is."""
-    events.send(BATCH_TEXT_EVENT, batch_text())
+    """Tell the frontend the text held for the input row changed, not what it is:
+    only its number."""
+    with seq_lock:
+        text = batch_text()
+        events.send(BATCH_TEXT_EVENT, text, next_seq())
 
 
 def current_state():
@@ -1340,14 +1377,14 @@ class Plugin:
     async def get_batch_text(self):
         """Asked for as the frontend is told the text changed, or on its timer where it
         is not told, and only while text may be held for the input row."""
-        return await asyncio.to_thread(batch_text)
+        return await asyncio.to_thread(numbered_batch_text)
 
     async def set_batch_row_missing(self, missing):
         bridge.batch_row_missing = bool(missing)
 
     async def get_keyboard_mode(self):
         """What the Steam keyboard needs, often and cheaply."""
-        return await asyncio.to_thread(keyboard_mode)
+        return await asyncio.to_thread(numbered_keyboard_mode)
 
     async def set_keyboard_hangul(self, enabled):
         """Ask for Hangul mode on or off, and answer once the daemon has it, or has
@@ -1357,9 +1394,9 @@ class Plugin:
         if bridge.remote_app is not None:
             bridge.remote_hangul = wanted
             await asyncio.to_thread(publish_keyboard_mode)
-            return keyboard_mode()
+            return await asyncio.to_thread(numbered_keyboard_mode)
         await switch_hangul_mode(wanted)
-        return await asyncio.to_thread(keyboard_mode)
+        return await asyncio.to_thread(numbered_keyboard_mode)
 
 
 # Calls that change what the input servers or the Steam keyboard are to do: the

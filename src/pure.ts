@@ -133,3 +133,10 @@ export function pasteMode(game: Record<string, boolean | number> | null | undefi
     if (game?.paste_batch ?? true) return "batch";
     return game?.paste_word ? "word" : "char";
 }
+
+// Whether the keyboard, laid over the foot of a Steam page, would hide the element
+// with focus, a text field or what holds a web page: its foot lower than the
+// keyboard's top, in the window's pixels.
+export function fieldUnderKeyboard(fieldBottom: number, keyboardTop: number): boolean {
+    return fieldBottom > keyboardTop;
+}
