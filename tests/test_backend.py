@@ -3,8 +3,10 @@ each other. No X server is needed: the daemon's server is a fake."""
 
 import asyncio
 import importlib.util
+import json
 import logging
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -693,6 +695,74 @@ class BackendTest(unittest.TestCase):
             run(plugin.set_game_enabled(plugin, "3", True))
         with self.assertRaises(ValueError):
             run(plugin.set_account(plugin, "not a number"))
+
+
+    def test_unloading_goes_on_after_decky_closes_its_socket(self):
+        """Decky's socket loop in the plugin's process, as in 3.3.1 and 4.0.0: at the end it
+        reads "" over and over without giving the loop a turn, so what stops the plugin
+        would wait forever. Mended, the loop waits there, and the rest goes on."""
+        class UnixSocket:  # decky_loader/localplatform/localsocket.py
+            def __init__(self, on_new_message):
+                self.active = True
+                self.on_new_message = on_new_message
+
+            async def _read_single_line(self, reader):
+                line = bytearray()
+                while self.active:
+                    try:
+                        line.extend(await reader.readuntil())
+                    except asyncio.LimitOverrunError:
+                        line.extend(await reader.read(reader._limit))
+                        continue
+                    except asyncio.IncompleteReadError as err:
+                        line.extend(err.partial)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    else:
+                        break
+                return line.decode("utf-8")
+
+            async def _listen_for_method_call(self, reader, writer):
+                while self.active and self.on_new_message:
+                    line = await self._read_single_line(reader)
+                    asyncio.create_task(self.on_new_message(line)).add_done_callback(
+                        lambda task: task.exception())
+
+        async def on_new_message(line):
+            json.loads(line)
+
+        backend = self.backend
+        module = type(sys)(backend.DECKY_SOCKET_MODULE)
+        module.UnixSocket = UnixSocket
+        self.addCleanup(sys.modules.pop, backend.DECKY_SOCKET_MODULE, None)
+        self.assertFalse(backend.mend_decky_socket())  # not there: nothing to do
+        sys.modules[backend.DECKY_SOCKET_MODULE] = module
+        self.assertTrue(backend.mend_decky_socket())
+        self.assertFalse(backend.mend_decky_socket())  # once
+
+        plugin_side, decky_side = socket.socketpair()
+        decky = UnixSocket(on_new_message)
+        unloaded = []
+
+        async def stop():
+            reader, writer = await asyncio.open_connection(sock=plugin_side)
+            listening = asyncio.create_task(decky._listen_for_method_call(reader, writer))
+            await asyncio.sleep(0.05)
+            decky_side.close()  # Decky stopping the plugin
+            for _ in range(5):  # what _unload waits for
+                await asyncio.sleep(0.01)
+            unloaded.append(True)
+            listening.cancel()
+            writer.close()
+
+        running = threading.Thread(target=asyncio.run, args=(stop(),), daemon=True)
+        running.start()
+        running.join(3)
+        if running.is_alive():
+            decky.active = False  # lets the spinning loop go
+            running.join(3)
+        self.assertEqual(unloaded, [True])
 
 
 if __name__ == "__main__":

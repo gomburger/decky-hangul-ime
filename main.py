@@ -7,6 +7,7 @@ focused game uses.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -1191,11 +1192,40 @@ def require_account():
         raise ValueError("Steam account is not known yet")
 
 
+# Decky's end of the socket in this process (3.3.1 and 4.0.0): as Decky stops the plugin
+# it closes its side, and UnixSocket._listen_for_method_call then reads "" over and over
+# without giving the event loop a turn. What stops the plugin waits forever, _unload does
+# not finish (the daemons are left running), and Decky kills the process 5 s on
+# (SteamDeckHomebrew/decky-loader#975). Waiting there instead lets it; a Decky that
+# stops reading at the end is not changed by it.
+DECKY_SOCKET_MODULE = "decky_loader.localplatform.localsocket"
+
+
+def mend_decky_socket():
+    """True if mended now; False where there is no such loop, or it is mended already."""
+    socket_class = getattr(sys.modules.get(DECKY_SOCKET_MODULE), "UnixSocket", None)
+    read = getattr(socket_class, "_read_single_line", None)
+    if read is None or getattr(read, "mended", False):
+        return False
+
+    @functools.wraps(read)
+    async def read_single_line(self, reader):
+        line = await read(self, reader)
+        if not line and reader.at_eof():
+            await asyncio.get_running_loop().create_future()  # until the process ends
+        return line
+
+    read_single_line.mended = True
+    socket_class._read_single_line = read_single_line
+    return True
+
+
 class Plugin:
     # Decky calls these on the class itself, so `self` is not an instance and
     # the state lives at module level.
     async def _main(self):
         global sync_task
+        mend_decky_socket()  # first: anything may be under way as Decky stops the plugin
         await asyncio.to_thread(stop_leftover_daemons)
         bridge.load()
         sync_task = asyncio.create_task(sync_loop())
