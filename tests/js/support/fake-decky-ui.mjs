@@ -20,3 +20,8 @@ export const PanelSection = "PanelSection";
 export const PanelSectionRow = "PanelSectionRow";
 export const SliderField = "SliderField";
 export const Toggle = "Toggle";
+
+// Steam's own numbers (FooterLegend.d.ts): the buttons the panel's tabs listen for,
+// and where focus enters a row of them.
+export const GamepadButton = { BUMPER_LEFT: 5, BUMPER_RIGHT: 6 };
+export const NavEntryPositionPreferences = { PREFERRED_CHILD: 4 };

@@ -6,7 +6,7 @@ import type { KeyboardMode } from "./backend";
 import { batchTextTold, followBatchText, unwatchPages } from "./batch-row";
 import { BATCH_TEXT_POLL_MS, KEYBOARD_MODE_POLL_MS, fitPages, followKeyboardMode, hideHangul, keyboardModeTold, keyboardShowing, keyboards, restoreHostToggleKeys, stopOpeningLooks, unlistenPages, unpatchKeyboardClasses, unwatchKeyboards } from "./keyboard";
 import { convenienceTimer, loadConvenienceSettings, patchKeyboards, removeKeyboardOpacity } from "./opacity";
-import { ACCOUNT_RETRY_MS, App, FIRST_SHORTCUT_APP_ID, XIM_OPTION_SET, isLoggedInSteamId, removePickerStyle } from "./panel";
+import { ACCOUNT_RETRY_MS, App, FIRST_SHORTCUT_APP_ID, PluginListIcon, XIM_OPTION_SET, isLoggedInSteamId, removePickerStyle } from "./panel";
 import { h } from "./shared";
 import { followSteamEvents, onKeyboardHidden, onKeyboardShown, readLaunchOptions, resetKeyboardClasses, restoreKeyboards, unwatchKeyboardShown } from "./steam-internals";
 
@@ -67,7 +67,7 @@ export default definePlugin(() => {
         // the back button without a second Title class (its padding and shadow) inside.
         titleView: h("div", { style: { flex: 0.9 } }, "한글 IME"),
         content: h(App, null),
-        icon: h("span", { style: { fontWeight: "bold" } }, "한"),
+        icon: h(PluginListIcon, null),
         onDismount() {
             stopSteamEvents();
             removePickerStyle();

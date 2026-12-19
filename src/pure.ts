@@ -140,3 +140,65 @@ export function pasteMode(game: Record<string, boolean | number> | null | undefi
 export function fieldUnderKeyboard(fieldBottom: number, keyboardTop: number): boolean {
     return fieldBottom > keyboardTop;
 }
+
+// The game whose settings the panel shows: one chosen in the panel, while it can be
+// shown (registered, or running); else the running one. With no game running, none
+// until one is chosen.
+export function gameToShow(running: string | null, registered: string[], chosen: string | null): string | null {
+    if (chosen !== null && (registered.includes(chosen) || chosen === running)) return chosen;
+    return running;
+}
+
+// The games to choose from, in the order they show: the running one first, then
+// the one played last (Steam's time for each, 0 where it has none), by name where
+// that is the same.
+export interface ListedGame {
+    appId: string;
+    name: string;
+    playedAt: number;
+}
+
+export function gamesByRecent(games: ListedGame[], running: string | null): ListedGame[] {
+    return [...games].sort((one, other) => Number(other.appId === running) - Number(one.appId === running)
+        || other.playedAt - one.playedAt
+        || one.name.localeCompare(other.name, "ko"));
+}
+
+// Steam's numbers for its keyboard layouts, as its settings keep them: Korean, and
+// the English ones (QWERTY, QWERTY International, Dvorak, Colemak).
+export const KOREAN_LAYOUT_ID = 13;
+export const ENGLISH_LAYOUT_IDS = [0, 26, 27, 28];
+// Those Steam types through an engine of IBus: Chinese (2, 3, 31, 32, 34), Japanese
+// (12, 33) and Korean. Any other's letters are typed as they show.
+export const ENGINE_LAYOUT_IDS = [2, 3, 12, KOREAN_LAYOUT_ID, 31, 32, 33, 34];
+
+// Whether the keyboard has the Korean layout and one English layout, and no other:
+// the globe key, through them all, then switches between Hangul and English. Not where
+// the layouts could not be read (null), nor with none chosen, which is all of them to
+// Steam.
+export function koreanAndEnglishOnly(layouts: number[] | null): boolean {
+    return layouts?.length === 2 && layouts.includes(KOREAN_LAYOUT_ID)
+        && layouts.some((layout) => ENGLISH_LAYOUT_IDS.includes(layout));
+}
+
+// Whether the keyboard has the Korean layout and two others or more. None chosen is
+// all of them. Not where they could not be read (null).
+export function manyWithKorean(layouts: number[] | null): boolean {
+    return layouts?.length === 0 || (layouts !== null && layouts.length > 2 && layouts.includes(KOREAN_LAYOUT_ID));
+}
+
+// Whether a layout, by Steam's number, is the one Hangul is left for with that many:
+// the English one typed on last, or any while none was; with no English layout
+// chosen, any but the Korean one.
+export function leavesHangulFor(layout: number, layouts: number[], lastEnglish: number | null): boolean {
+    const chosen = (one: number) => layouts.length === 0 || layouts.includes(one);
+    if (lastEnglish !== null && chosen(lastEnglish)) return layout === lastEnglish;
+    if (ENGLISH_LAYOUT_IDS.some(chosen)) return ENGLISH_LAYOUT_IDS.includes(layout);
+    return layout !== KOREAN_LAYOUT_ID;
+}
+
+// How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
+// scrolled, over the height that folds.
+export function tabsFold(scrollTop: number, height: number): number {
+    return Math.min(Math.max(scrollTop / height, 0), 1);
+}

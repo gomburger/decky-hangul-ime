@@ -15,6 +15,7 @@ import re
 import signal
 import socket
 import select
+import shutil
 import subprocess
 import sys
 import threading
@@ -41,6 +42,8 @@ except ImportError:
 SETTINGS_DIR = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp/hangul-ime-bridge")
 USER_HOME = os.environ.get("DECKY_USER_HOME", "/home/deck")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+# As it was before a game's options were shared between accounts (share_options).
+UNSHARED_SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings-before-1.6.0.json")
 DAEMON_SCRIPT = os.path.join(PLUGIN_DIR, "py_modules", "xim_daemon.py")
 # How often the processes are matched to the focus and settings, when nothing calls
 # for it sooner: a change of focus, a game or stream starting or ending, or a
@@ -388,7 +391,8 @@ def clean_games(games):
 
 class Bridge:
     def __init__(self):
-        # Launch options belong to a Steam account, so the games do too.
+        # Launch options belong to a Steam account, so which games are registered does
+        # too. A game's options are the same for all: one dict, in each account's games.
         self.accounts = {}  # Steam ID -> games
         self.account = None
         self.games = {}  # the current account's: app id -> {option: value}
@@ -496,9 +500,32 @@ class Bridge:
             return
         self.account = account
         self.games = self.accounts.setdefault(account, {})
+        self.share_options()
         self.game_window = None
         self.active_game = None
         self.in_game = False
+
+    def share_options(self):
+        """Give a game the same options in every account. Saved apart, as they were
+        before 1.6.0, they can differ: the current account's are kept, else the
+        first's, and the file as it was is left beside the settings, once."""
+        shared = {}
+        for games in (self.games, *self.accounts.values()):
+            for app, game in games.items():
+                shared.setdefault(app, game)
+        if any(game != shared[app] for games in self.accounts.values() for app, game in games.items()):
+            try:
+                if not os.path.exists(UNSHARED_SETTINGS_FILE):
+                    shutil.copyfile(SETTINGS_FILE, UNSHARED_SETTINGS_FILE)
+            except OSError as error:
+                log.warning("could not keep a copy of the settings: %s", error)
+        for games in self.accounts.values():
+            for app in games:
+                games[app] = shared[app]
+
+    def shared_game(self, app):
+        """A game's options where any account has it registered, else None."""
+        return next((games[app] for games in self.accounts.values() if app in games), None)
 
     def unclaimed_games(self):
         return sorted(app for app in self.legacy_games if app not in self.games)
@@ -507,7 +534,7 @@ class Bridge:
         """Give the current account its games from before they were kept per account."""
         for app in apps:
             if app in self.legacy_games and app not in self.games:
-                self.games[app] = dict(self.legacy_games[app])
+                self.games[app] = self.shared_game(app) or dict(self.legacy_games[app])
 
     def sync(self):
         """Match the running processes to the current focus and settings."""
@@ -1265,11 +1292,12 @@ class Plugin:
 
     async def set_game_enabled(self, app_id, enabled):
         """Use the bridge in a game, for both the Steam keyboard and the physical
-        one, or stop, which forgets the game's other options too."""
+        one, or stop. Its options are those it has in another account, and are
+        forgotten once no account has it registered."""
         require_account()
         app = str(app_id)
         if enabled:
-            bridge.games.setdefault(app, new_game())
+            bridge.games.setdefault(app, bridge.shared_game(app) or new_game())
         else:
             bridge.games.pop(app, None)
         bridge.option_changed_at[app] = seconds_since_boot()

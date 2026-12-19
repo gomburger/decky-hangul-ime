@@ -212,6 +212,55 @@ function pasteMode(game) {
 function fieldUnderKeyboard(fieldBottom, keyboardTop) {
     return fieldBottom > keyboardTop;
 }
+// The game whose settings the panel shows: one chosen in the panel, while it can be
+// shown (registered, or running); else the running one. With no game running, none
+// until one is chosen.
+function gameToShow(running, registered, chosen) {
+    if (chosen !== null && (registered.includes(chosen) || chosen === running))
+        return chosen;
+    return running;
+}
+function gamesByRecent(games, running) {
+    return [...games].sort((one, other) => Number(other.appId === running) - Number(one.appId === running)
+        || other.playedAt - one.playedAt
+        || one.name.localeCompare(other.name, "ko"));
+}
+// Steam's numbers for its keyboard layouts, as its settings keep them: Korean, and
+// the English ones (QWERTY, QWERTY International, Dvorak, Colemak).
+const KOREAN_LAYOUT_ID = 13;
+const ENGLISH_LAYOUT_IDS = [0, 26, 27, 28];
+// Those Steam types through an engine of IBus: Chinese (2, 3, 31, 32, 34), Japanese
+// (12, 33) and Korean. Any other's letters are typed as they show.
+const ENGINE_LAYOUT_IDS = [2, 3, 12, KOREAN_LAYOUT_ID, 31, 32, 33, 34];
+// Whether the keyboard has the Korean layout and one English layout, and no other:
+// the globe key, through them all, then switches between Hangul and English. Not where
+// the layouts could not be read (null), nor with none chosen, which is all of them to
+// Steam.
+function koreanAndEnglishOnly(layouts) {
+    return layouts?.length === 2 && layouts.includes(KOREAN_LAYOUT_ID)
+        && layouts.some((layout) => ENGLISH_LAYOUT_IDS.includes(layout));
+}
+// Whether the keyboard has the Korean layout and two others or more. None chosen is
+// all of them. Not where they could not be read (null).
+function manyWithKorean(layouts) {
+    return layouts?.length === 0 || (layouts !== null && layouts.length > 2 && layouts.includes(KOREAN_LAYOUT_ID));
+}
+// Whether a layout, by Steam's number, is the one Hangul is left for with that many:
+// the English one typed on last, or any while none was; with no English layout
+// chosen, any but the Korean one.
+function leavesHangulFor(layout, layouts, lastEnglish) {
+    const chosen = (one) => layouts.length === 0 || layouts.includes(one);
+    if (lastEnglish !== null && chosen(lastEnglish))
+        return layout === lastEnglish;
+    if (ENGLISH_LAYOUT_IDS.some(chosen))
+        return ENGLISH_LAYOUT_IDS.includes(layout);
+    return layout !== KOREAN_LAYOUT_ID;
+}
+// How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
+// scrolled, over the height that folds.
+function tabsFold(scrollTop, height) {
+    return Math.min(Math.max(scrollTop / height, 0), 1);
+}
 
 // Where the plugin reaches into Steam and Decky beyond their public API, and what
 // happens when a Steam update breaks each: the place to look first after one.
@@ -237,14 +286,14 @@ function fieldUnderKeyboard(fieldBottom, keyboardTop) {
 //   too (learnKeyboardBackdrop), only where it holds nothing else: not found, the
 //   backdrop shows through the keyboard.
 // - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
-// - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
-//   panel.ts): no app, and
-//   the panel shows no game to set.
+// - @decky/ui's Router.MainRunningApp (the game tab, panel.ts): no app, and the
+//   panel shows no running game, only the registered ones to choose from.
 //
 // SteamClient
 // - Apps.RegisterForAppDetails, Set(Shortcut|App)LaunchOptions (readLaunchOptions,
 //   applyLaunchOptions, applyLocaleOption): no answer in 5 s, and the panel says the options could
-//   not be read.
+//   not be read. Not told of a game's options (followLaunchOption), the panel shows
+//   no button to put the option back for a game that does not run.
 // - Apps.RegisterForAppDetails' strCompatToolName, for the apps in the global
 //   collectionStore's localGamesCollection and deckDesktopApps (protonGames, the
 //   panel's game picker): the store gone, the picker lists no game; an app with no
@@ -279,6 +328,10 @@ function fieldUnderKeyboard(fieldBottom, keyboardTop) {
 // - VirtualKeyboardManager.HandleVirtualKeyDown (sendLetter), KeyboardLocation
 //   (keyboardAtTop: "center-bottom" or "center-top"; without it, measured from the
 //   element).
+// - The keyboard's settings, the export with GetKeyboardLayoutSettings, searched for
+//   with findModule (keyboardLayouts): not found, or its selectedLayouts and
+//   currentLayout gone, the globe key goes between Hangul and English, looking at the
+//   layout until it shows, however many there are (readLayouts in keyboard.ts).
 //
 // The keyboard component, found through React's fiber
 // - __reactFiber$ up from a [data-key] element to the component with
@@ -289,16 +342,42 @@ function fieldUnderKeyboard(fieldBottom, keyboardTop) {
 //   setState are wrapped (patchKeyboardClass, keyboard.ts) and put back on
 //   dismount (unpatchKeyboardClasses). Missing optional ones are left unwrapped: the globe
 //   key then hides with one layout, and long presses show extended characters.
-// - Its state: standardLayout.name, layoutState, toggleStates (layoutName,
+// - Its setState({ standardLayout }) as the globe key changes the layout: what the
+//   mode follows (noteLayoutChange, keyboard.ts). Not called so, the mode goes with the
+//   layout as it shows, a moment later (lookAfterGlobe), and the panel's light for the
+//   Steam keyboard turns yellow.
+// - Its state: standardLayout.name and .layout, layoutState, toggleStates (layoutName,
 //   hangulShowing, typeLetter, followLayout, all in keyboard.ts). No fallback of its own: renamed,
 //   the layout is not followed and Hangul is not seen as showing. Look here when
 //   the keyboard opens on the wrong layout.
+// - Its context, the IBus input context its TypeKeyInternal types through, read before
+//   it first waits: without it, Steam types the letter itself (typeAsShown, keyboard.ts).
+//   Kept elsewhere, an English layout may type Hangul after the globe key is pressed
+//   quickly, as without the plugin.
 // - The input row's hook, found by its state's shape (findInputRowHook;
 //   isInputRowState in pure.ts): not found, the backend is told (setBatchRowMissing), and
 //   the Steam keyboard's text is pasted as it is typed rather than held.
 // - SP_REACTDOM.flushSync (drawNow, as the input row is put back in batch-row.ts):
 //   without it, the row put back shows a frame later, and flickers.
 // - The panel's navigation node, TakeFocus (takeSteamFocus): else a browser focus.
+// - A tab's navigation node, which its Focusable hands down as a React context, and
+//   its BTakeFocus (takeTabFocus): else takeSteamFocus.
+//
+// The panel's tabs (tabs.ts)
+// - SteamUIStore.GamepadUIAudio.PlayNavSound (playTabSound): L1 and R1 change the
+//   panel's tab in silence.
+// - The vgp_onbuttondown DOM event on the panel's element (useTab in tabs.ts): L1 and
+//   R1 do not change its tab; focus on a tab still does.
+// - /steaminputglyphs/sd_l1.svg and sd_r1.svg on steamloopback.host (BumperGlyph in
+//   tabs.ts): L1 and R1 beside the tabs show by name.
+// - The Quick Access scroller, found by its overflow style, and its
+//   scroll-padding-top (usePinnedTabs in tabs.ts): not found, the tabs scroll away
+//   with the panel, their names unfolded.
+// - appStore.GetAppOverviewByAppID's display_name and rt_last_time_played (gameName,
+//   gameLastPlayed in panel.ts; the game tab's picker): no name, the app's id shows;
+//   no time, the registered games are listed by name. Its app_type (steamAppOf in
+//   panel.ts): none, and a non-Steam game's launch options are read and set
+//   through the calls for a Steam game's, which may not reach them.
 
 // Steam closes its keyboard on Enter through this flag on each window's keyboard
 // manager, and sets the flag for single-line text. While the setting is on, the flag
@@ -327,6 +406,35 @@ function restoreKeyboards() {
         manager.m_bDismissOnEnter = stored;
     }
     keptOpen.clear();
+}
+// The layouts chosen in Steam's keyboard settings, by Steam's numbers; null where they
+// cannot be read. As Steam does, the one in use counts though it is not among those
+// chosen. What holds them is searched for once, through every module.
+let keyboardSettings = null;
+function keyboardLayouts() {
+    try {
+        if (!keyboardSettings)
+            DFL.findModule((module) => {
+                for (const name of Object.keys(module ?? {})) {
+                    try {
+                        if (typeof module[name]?.GetKeyboardLayoutSettings !== "function")
+                            continue;
+                        keyboardSettings = module[name];
+                        return true;
+                    }
+                    catch {
+                        /* an export that cannot be read is not the one */
+                    }
+                }
+                return false;
+            });
+        const { selectedLayouts, currentLayout } = keyboardSettings.GetKeyboardLayoutSettings();
+        const chosen = Array.from(selectedLayouts);
+        return chosen.length ? [...new Set([...chosen, currentLayout])] : [];
+    }
+    catch {
+        return null;
+    }
 }
 // The keyboard's style classes are hashed and change with Steam updates, so they
 // are looked up rather than written down. findModule stops at the first match, and
@@ -683,6 +791,22 @@ function readLaunchOptions(appId, isShortcut) {
         });
     });
 }
+// Tells whether the game lacks the launch option and can be given it, at first and
+// each time its details change, until stopped. Never told where Steam does not answer.
+// Of a game not in the library, as a non-Steam one taken out of it, Steam answers with
+// no options at all, not even empty ones: nothing to put back there.
+function followLaunchOption(app, tell) {
+    try {
+        const registration = SteamClient.Apps.RegisterForAppDetails(app.appid, (details) => {
+            const options = app.app_type === SHORTCUT_APP_TYPE ? details?.strShortcutLaunchOptions : details?.strLaunchOptions;
+            tell(typeof options === "string" && addOption(options) !== options);
+        });
+        return () => registration?.unregister?.();
+    }
+    catch {
+        return () => { }; // Steam changed: the panel goes on without the button
+    }
+}
 // Returns whether the options changed: false where they had it, or did not, already.
 async function applyLaunchOptions(app, enabled) {
     const isShortcut = app.app_type === SHORTCUT_APP_TYPE;
@@ -725,6 +849,38 @@ function takeSteamFocus(element) {
         }
     }
     target.focus?.();
+}
+// Focus on one of the panel's tabs, as L1 or R1 shows it: through the node its
+// Focusable hands down as a context, found on the element's fibers as a value that
+// can take focus. Steam hears of a browser focus only as it changes: where the two
+// had come apart, the next tab showed and the focus stayed on the last one (Screen
+// Recorder, 2026-12-15).
+const FOCUS_FROM_APPLICATION = 2;
+function takeTabFocus(element) {
+    const target = element;
+    if (!target)
+        return;
+    const fiberKey = Object.keys(target).find((key) => key.startsWith("__reactFiber$"));
+    for (let fiber = fiberKey ? target[fiberKey] : null, level = 0; fiber && level < 30; fiber = fiber.return, level++) {
+        const node = fiber.memoizedProps?.value;
+        if (typeof node?.BTakeFocus !== "function")
+            continue;
+        if (node.BTakeFocus(FOCUS_FROM_APPLICATION))
+            return;
+        break;
+    }
+    takeSteamFocus(element);
+}
+// The sound of Steam's own tabs as L1 or R1 changes them, or finds no more that way.
+const TAB_SOUND = 20;
+const NO_TAB_SOUND = 25;
+function playTabSound(changed) {
+    try {
+        window.SteamUIStore?.GamepadUIAudio?.PlayNavSound?.(changed ? TAB_SOUND : NO_TAB_SOUND);
+    }
+    catch {
+        // Steam changed: no sound.
+    }
 }
 // Steam tells when a game or a Remote Play stream starts or ends: the backend looks
 // at once, rather than at its next idle look.
@@ -944,8 +1100,14 @@ function patchKeyboards() {
 // - the Korean layout shows as it is, but each jamo key types the letter at its
 //   place, which is composed into Hangul like a physical keyboard's, and Hangul
 //   mode follows the layout: on with the Korean layout, off with any other,
-// - the globe key switches between the Korean layout and the others, as Hangul and
-//   English; with no Korean layout, it turns Hangul mode on and off,
+// - the globe key goes to the next layout at each press, as Steam's own, and Hangul
+//   mode follows the layout as Steam tells of its change (noteLayoutChange), or, should
+//   Steam no longer tell, as it shows (lookAfterGlobe). The Hangul key and the panel's
+//   card go between the Korean and an English layout, past any others. That is with
+//   the Korean layout and an English one, or two others or more. Else, where the
+//   layouts cannot be read, and in Remote Play, where the host is switched before the
+//   layout, the globe key switches between the Korean layout and the others, as Hangul
+//   and English; with no Korean layout, it turns Hangul mode on and off,
 // - while Hangul shows, Caps Lock does nothing, and long presses bring up no
 //   extended characters.
 // All of it only while typing into the game: Steam's own text fields, as in the
@@ -970,6 +1132,8 @@ const EMPTY_INPUT_ROW = " ";
 const GLOBE_KEY = "SwitchKeys_Layout";
 const KOREAN_LAYOUT = "korean";
 const LAYOUT_SWITCH_TRIES = 6;
+// With all of Steam's layouts to go through: more than it has.
+const ALL_LAYOUTS_TRIES = 40;
 // Switching the layout, how often it is looked at, and how long a globe key may
 // take to show before it is pressed again: pressed before it shows, it would go
 // one layout past.
@@ -1027,12 +1191,38 @@ function hangulShowing(keyboard) {
 function hasManyLayouts(keyboard, own) {
     return typeof own.BIsKeyEnabled === "function" ? own.BIsKeyEnabled.call(keyboard, GLOBE_KEY) : true;
 }
+// Steam was seen to change the layout at a globe key without telling of it: what it
+// tells is then not waited for, until this plugin or Steam starts again. The panel's
+// light for the Steam keyboard shows it.
+let globeFallback = false;
+// The layouts the globe key goes through one at a time, read as a keyboard opens;
+// null where it goes between Hangul and English.
+function readLayouts() {
+    const layouts = keyboardLayouts();
+    return manyWithKorean(layouts) || koreanAndEnglishOnly(layouts) ? layouts : null;
+}
+function cycledLayouts(keyboard) {
+    const layouts = keyboardMode.remote ? null : keyboardState(keyboard).cycled ?? null;
+    // With two, a switch that looks at the layout until it shows does as well.
+    return globeFallback && koreanAndEnglishOnly(layouts) ? null : layouts;
+}
+// The English layout typed on last, by Steam's number, kept through openings.
+let lastEnglish = null;
+// Whether the layout showing is the one a switch goes to.
+function showsWanted(keyboard, toKorean) {
+    const layouts = cycledLayouts(keyboard);
+    if (toKorean || !layouts)
+        return showsKorean(keyboard) === toKorean;
+    return leavesHangulFor(keyboard.state?.standardLayout?.layout, layouts, lastEnglish);
+}
 function typeLetter(keyboard, letter, key) {
     const toggles = keyboard.state?.toggleStates ?? {};
     const shift = Boolean(key.strShifted) || toggleOn(toggles.Shift);
-    // Switching to Hangul, the daemon may not compose yet: the letter waits.
+    // Switching to Hangul, the daemon may not compose yet: the letter waits. While a
+    // switch is asked for, the mode last heard of says nothing: pressed quickly, the
+    // daemon may have changed since.
     const waiting = hangulTarget === true || switchingToKorean(keyboard);
-    if (waiting && !keyboardMode.hangul && !keyboardMode.remote)
+    if (waiting && (hangulTarget !== null || !keyboardMode.hangul) && !keyboardMode.remote)
         heldLetters.push({ keyboard, letter, shift });
     else
         sendLetter(keyboard, letter, shift);
@@ -1059,18 +1249,54 @@ function switchingToKorean(keyboard) {
     return state.switching && !state.toEnglish && typingIntoGame(keyboard);
 }
 // From the globe key until the daemon has left Hangul mode, it would compose what is
-// typed, so keys wait, whatever the keyboard already shows.
+// typed, so keys wait, whatever the keyboard already shows, and whatever mode was last
+// heard of: an answer that Hangul is on is not taken once English is asked for. Not
+// what is typed on the Korean layout when already on the way back to it: letters.
 function goingToEnglish(keyboard) {
     // In Remote Play the host composes: nothing here has to wait for a mode.
     if (!keyboardMode.active || keyboardMode.remote || !typingIntoGame(keyboard))
         return false;
-    return keyboardState(keyboard).toEnglish === true || (hangulTarget === false && keyboardMode.hangul);
+    if (switchingToKorean(keyboard) && showsKorean(keyboard))
+        return false;
+    return keyboardState(keyboard).toEnglish === true || hangulTarget === false;
 }
 function releaseHeldKeys() {
     const held = heldKeys;
     heldKeys = [];
-    for (const { keyboard, own, key } of held)
-        own.TypeKeyInternal.call(keyboard, key);
+    typeHeldKeys(held);
+}
+function typeHeldKeys(held) {
+    for (const { keyboard, own, key, asShown } of held) {
+        if (asShown)
+            typeAsShown(keyboard, own, key);
+        else
+            own.TypeKeyInternal.call(keyboard, key);
+    }
+}
+// Whether a key typed now is to come out as it shows: into the game, on a layout Steam
+// has no IBus engine for. Steam turns on the engine of the Korean layout only after
+// saving its settings, and does not give that up if the layout changes meanwhile: the
+// globe key pressed quickly can leave Hangul on under an English layout, for good.
+function typesAsShown(keyboard) {
+    const layout = keyboard.state?.standardLayout?.layout;
+    return typeof layout === "number" && !ENGINE_LAYOUT_IDS.includes(layout)
+        && keyboardMode.active && typingIntoGame(keyboard);
+}
+// Type a key Steam's way, but past IBus, whichever engine it has on: Steam looks for
+// its input context as it starts, and without one types the letter itself.
+function typeAsShown(keyboard, own, key) {
+    const context = keyboard.context;
+    if (!context)
+        return own.TypeKeyInternal.call(keyboard, key);
+    keyboard.context = null;
+    try {
+        return own.TypeKeyInternal.call(keyboard, key);
+    }
+    finally {
+        // Not if React, drawing it meanwhile, has given it one.
+        if (keyboard.context === null)
+            keyboard.context = context;
+    }
 }
 function patchKeyboardClass(keyboard) {
     const prototype = Object.getPrototypeOf(keyboard);
@@ -1089,8 +1315,10 @@ function patchKeyboardClass(keyboard) {
             pressGlobe(this, own);
             return undefined;
         }
+        // Typed before the next look at a layout Steam did not tell of.
+        lookAfterGlobe(this);
         if (goingToEnglish(this)) {
-            heldKeys.push({ keyboard: this, own, key });
+            heldKeys.push({ keyboard: this, own, key, asShown: typesAsShown(this) });
             return undefined;
         }
         if (key?.strKey === CAPS_LOCK_KEY && hostToggleShowing(this)) {
@@ -1113,6 +1341,11 @@ function patchKeyboardClass(keyboard) {
                 return undefined;
             }
         }
+        const layout = this.state?.standardLayout?.layout;
+        if (key?.strKey !== GLOBE_KEY && ENGLISH_LAYOUT_IDS.includes(layout))
+            lastEnglish = layout;
+        if (typesAsShown(this))
+            return typeAsShown(this, own, key);
         return own.TypeKeyInternal.call(this, key);
     };
     if (typeof own.BIsKeyEnabled === "function") {
@@ -1141,6 +1374,7 @@ function patchKeyboardClass(keyboard) {
     // The left stick's click turns Caps Lock on here, not through TypeKeyInternal: in
     // Remote Play that is the host's switch too.
     prototype.setState = function (update, callback) {
+        noteLayoutChange(this, update);
         const remoteKorean = hostToggleShowing(this);
         if (!remoteKorean && !hangulShowing(this))
             return own.setState.call(this, update, callback);
@@ -1174,6 +1408,7 @@ function unpatchKeyboardClasses() {
             delete prototype.setState;
     }
     patchedKeyboardClasses.clear();
+    globeFallback = false;
 }
 // Press the globe key Steam's way until the layout is the one wanted, or give up.
 function switchLayout(keyboard, toKorean) {
@@ -1197,7 +1432,7 @@ function switchLayout(keyboard, toKorean) {
         const toKorean = !state.toEnglish;
         const name = layoutName(keyboard);
         const shown = name !== state.pressedOn || Date.now() - state.pressedAt >= LAYOUT_SHOW_MS;
-        if (shown && showsKorean(keyboard) === toKorean) {
+        if (shown && showsWanted(keyboard, toKorean)) {
             state.switching = false;
             state.toEnglish = false;
             state.layout = name;
@@ -1208,8 +1443,7 @@ function switchLayout(keyboard, toKorean) {
             state.switching = false; // closed meanwhile: done again as it opens
             state.toEnglish = false;
             // Typing is over: letters held for Hangul would come out later, elsewhere.
-            if (hangulTarget === null)
-                heldLetters = heldLetters.filter((held) => held.keyboard !== keyboard);
+            dropHeldLetters(keyboard);
             releaseHeldKeys();
             return;
         }
@@ -1217,7 +1451,9 @@ function switchLayout(keyboard, toKorean) {
             state.nextLook = setTimeout(step, LAYOUT_SWITCH_STEP_MS);
             return;
         }
-        if (state.tries >= LAYOUT_SWITCH_TRIES) {
+        const layouts = cycledLayouts(keyboard);
+        const tries = !layouts ? LAYOUT_SWITCH_TRIES : layouts.length || ALL_LAYOUTS_TRIES;
+        if (state.tries >= tries) {
             state.switching = false;
             state.toEnglish = false;
             releaseHeldKeys();
@@ -1236,12 +1472,84 @@ function switchLayout(keyboard, toKorean) {
     }
     step();
 }
+function dropHeldLetters(keyboard) {
+    if (hangulTarget === null)
+        heldLetters = heldLetters.filter((held) => held.keyboard !== keyboard);
+}
+// Where the globe key goes through all the layouts: Steam tells its keyboard of the
+// next one as it is pressed, before it shows, and Hangul mode goes with it at once, so
+// that what is typed next waits for the mode as in a switch. A switch looks at the
+// layouts it passes itself.
+function noteLayoutChange(keyboard, update) {
+    const name = update?.standardLayout?.name;
+    if (!name)
+        return;
+    const state = keyboardState(keyboard);
+    stopLookingAfterGlobe(state);
+    if (!keyboardMode.active || !cycledLayouts(keyboard))
+        return;
+    if (state.switching || !keyboardShown(keyboard) || !typingIntoGame(keyboard))
+        return;
+    state.layout = name;
+    state.toldAt = Date.now();
+    if (name === KOREAN_LAYOUT)
+        state.noKorean = false;
+    switchHangulMode(name === KOREAN_LAYOUT);
+}
+function stopLookingAfterGlobe(state) {
+    clearTimeout(state.globeLook);
+    state.globeFrom = undefined;
+}
+// A globe key Steam has not told of: its layout may not change at all, as with a key
+// that did not take, or change untold, as after a Steam update that renames what is
+// looked for. Only the second is the fallback's: the mode then goes with the layout as
+// it shows, looked at every step for as long as it may take.
+function lookAfterGlobe(keyboard) {
+    const state = keyboardState(keyboard);
+    if (state.globeFrom === undefined)
+        return;
+    clearTimeout(state.globeLook);
+    if (state.switching || !keyboardMode.active || !keyboardShown(keyboard) || !typingIntoGame(keyboard)) {
+        stopLookingAfterGlobe(state);
+        return;
+    }
+    const name = layoutName(keyboard);
+    if (name && name !== state.globeFrom) {
+        if (!globeFallback)
+            console.warn("Hangul IME Bridge: Steam did not tell of the globe key's layout; following what shows instead.");
+        globeFallback = true;
+        state.globeFrom = name;
+        state.layout = name;
+        if (name === KOREAN_LAYOUT)
+            state.noKorean = false;
+        switchHangulMode(name === KOREAN_LAYOUT);
+    }
+    if (!cycledLayouts(keyboard) || Date.now() - state.globeAt >= LAYOUT_SHOW_MS)
+        stopLookingAfterGlobe(state);
+    else
+        state.globeLook = setTimeout(() => lookAfterGlobe(keyboard), LAYOUT_SWITCH_STEP_MS);
+}
 // In Remote Play the globe key also switches the host PC, by its Right Alt, sent
 // at once, so the keys typed after it reach the host in the new mode. The layout
 // switches once it is let go: a layout switching while it is held makes the host
 // switch more than once when pressed quickly (not when Right Alt goes alone).
 function pressGlobe(keyboard, own) {
     const state = keyboardState(keyboard);
+    if (cycledLayouts(keyboard)) {
+        if (state.switching) {
+            // A switch still on its way past the layouts ends here: one on from where it is.
+            clearTimeout(state.nextLook);
+            state.switching = false;
+            state.toEnglish = false;
+            dropHeldLetters(keyboard);
+        }
+        // Pressed again before the last one shows, from the same layout still.
+        state.globeFrom ??= layoutName(keyboard);
+        state.globeAt = Date.now();
+        own.TypeKeyInternal.call(keyboard, { strKey: GLOBE_KEY });
+        lookAfterGlobe(keyboard);
+        return;
+    }
     const switchHere = () => {
         // Pressed again while switching, before the layout shows it: back the other
         // way from where it is going, not from what shows.
@@ -1256,7 +1564,7 @@ function pressGlobe(keyboard, own) {
     else
         switchHere();
 }
-// The 가/A button in Remote Play: the panel is open over the stream, which then
+// The panel's card pressed in Remote Play: the panel is open over the stream, which then
 // gets no keys. Pressed twice, nothing is owed.
 const PANEL_CLOSED_WAIT_MS = 300;
 let hostToggleOwed = false;
@@ -1516,7 +1824,7 @@ function unwatchKeyboards() {
 }
 // The layout follows Hangul mode: as the keyboard opens, it shows the layout of the
 // mode it is in, whichever one Steam opened it on; and while it is open, a change of
-// mode some other way, as by the 가/A button or a physical Hangul key, changes the
+// mode some other way, as by the panel's card or a physical Hangul key, changes the
 // layout too. A change of layout while open, other than by the globe key, which is
 // already a change of mode, sets the mode.
 function followLayout(keyboard) {
@@ -1528,6 +1836,9 @@ function followLayout(keyboard) {
     const own = patchedKeyboardClasses.get(Object.getPrototypeOf(keyboard));
     const many = Boolean(own) && hasManyLayouts(keyboard, own);
     if (state.layout !== name) {
+        // Told of a change that does not show yet: the mode went with it already.
+        if (state.toldAt !== undefined && Date.now() - state.toldAt < LAYOUT_SHOW_MS)
+            return;
         const opening = state.layout === undefined;
         state.layout = name;
         if (korean)
@@ -1599,9 +1910,12 @@ function updateKeyboards() {
         if (!keyboardMode.active || !keyboardShown(keyboard) || !typingIntoGame(keyboard)) {
             if (!state.switching)
                 state.layout = undefined;
+            state.toldAt = undefined;
             continue;
         }
         openForGame = keyboard;
+        if (state.layout === undefined)
+            state.cycled = readLayouts();
         if (!keyboardOpenForGame) {
             keyboardOpenForGame = true;
             if (keyboardOpened(keyboard))
@@ -1655,15 +1969,34 @@ function newerMode(mode) {
 // Letters typed on the Korean layout while switching to Hangul: sent once it is on,
 // so they are composed rather than typed as English.
 let heldLetters = [];
+// Keys typed while switching to English, and whether the layout they were typed on, not
+// the one showing once they go, types as it shows.
 let heldKeys = [];
+// Type what waited for this mode. What was typed on the way to the other one, where a
+// keyboard is going already, waits for that.
+function sendHeld(hangul) {
+    const letters = hangul ? heldLetters : heldLetters.filter(({ keyboard }) => !switchingToKorean(keyboard));
+    heldLetters = heldLetters.filter((held) => !letters.includes(held));
+    // A keyboard closed meanwhile, or now on a text field of Steam's own: its letters
+    // were for the game, and would come out somewhere else.
+    const wanted = stillTyping(letters, (keyboard) => keyboardShown(keyboard) && typingIntoGame(keyboard));
+    for (const { keyboard, letter, shift } of wanted)
+        sendLetter(keyboard, letter, shift);
+    const keys = hangul ? heldKeys.filter(({ keyboard }) => !goingToEnglish(keyboard)) : heldKeys;
+    heldKeys = heldKeys.filter((held) => !keys.includes(held));
+    typeHeldKeys(keys);
+}
 async function switchHangulMode(on) {
     const target = on ?? !(hangulTarget ?? keyboardMode.hangul);
     if (target === (hangulTarget ?? keyboardMode.hangul)) {
-        releaseHeldKeys();
+        // Asked for already, what waits for it goes as it is answered.
+        if (hangulTarget === null)
+            sendHeld(target);
         return;
     }
     hangulTarget = target;
     modeSwitches += 1;
+    const asked = modeSwitches;
     let next = null;
     try {
         next = await setKeyboardHangul(target);
@@ -1671,22 +2004,17 @@ async function switchHangulMode(on) {
     catch {
         /* the mode stays as it was */
     }
-    if (hangulTarget !== target)
-        return; // a newer switch took over
+    // A newer switch took over: told by its number, as one before it may have asked for
+    // the same, and its answer is not the last one's.
+    if (modeSwitches !== asked)
+        return;
     hangulTarget = null;
     modeSwitches += 1;
     if (next && newerMode(next)) {
         lastHangulMode = next.hangul; // asked for here, so no layout to follow
         setKeyboardMode(next);
     }
-    const letters = heldLetters;
-    heldLetters = [];
-    // A keyboard closed meanwhile, or now on a text field of Steam's own: its letters
-    // were for the game, and would come out somewhere else.
-    const wanted = stillTyping(letters, (keyboard) => keyboardShown(keyboard) && typingIntoGame(keyboard));
-    for (const { keyboard, letter, shift } of wanted)
-        sendLetter(keyboard, letter, shift);
-    releaseHeldKeys();
+    sendHeld(next?.hangul ?? target);
 }
 let keyboardModeAskedAt = 0;
 // The pages a keyboard is open over, fitted to it (fitPagesToKeyboards in opacity.ts).
@@ -1991,8 +2319,254 @@ function batchTextTold(seq) {
     followBatchText();
 }
 
-// The Quick Access panel: the game's settings, the send method, and the
-// convenience settings, with the focus handling Steam's controller navigation needs.
+// The panel's tabs, as Screen Recorder has them: a row of them at the top, one
+// page under it. L1 and R1 go to the next one from anywhere in the panel, focus on
+// one shows it, and the one last shown is kept. The row stays at the top as the
+// panel scrolls, its names folded away. What the panel knows (its element, when it
+// last showed, the group that scrolls it to the top) is handed in: this module
+// imports nothing of the panel's.
+
+const TABS = ["game", "convenience", "advanced"];
+const TAB_NAMES = { game: "게임", convenience: "설정", advanced: "고급" };
+// Six teeth, the same from every side: at 10.3 from the middle, with 7.4 between them.
+const GEAR = "M9.47 5.05L9.68 1.96L14.32 1.96L14.53 5.05A7.4 7.4 0 0 1 16.76 6.33L19.53 4.98L21.85 8.99L19.29 10.72A7.4 7.4 0 0 1 19.29 13.28L21.85 15.01L19.53 19.02L16.76 17.67"
+    + "A7.4 7.4 0 0 1 14.53 18.95L14.32 22.04L9.68 22.04L9.47 18.95A7.4 7.4 0 0 1 7.24 17.67L4.47 19.02L2.15 15.01L4.71 13.28A7.4 7.4 0 0 1 4.71 10.72L2.15 8.99L4.47 4.98L7.24 6.33A7.4 7.4 0 0 1 9.47 5.05z";
+// Line drawings on a 24 grid: a controller with its grips, a gear (the settings for
+// every game), a pulse (how the input server and the games are doing). Each fills the
+// grid as far as its shape goes, so that none looks small beside the gear; the
+// controller is as wide as the grid and cannot be taller. The dots are lines too
+// short to see as lines, with round ends.
+const ICONS = {
+    game: [
+        ["path", { d: "M7.2 4.4h9.6a4.8 4.8 0 0 1 4.7 3.9l1.2 7.3a2.9 2.9 0 0 1-5.2 2.3L15.4 15.6H8.6l-2.1 2.3a2.9 2.9 0 0 1-5.2-2.3l1.2-7.3A4.8 4.8 0 0 1 7.2 4.4Z" }],
+        ["path", { d: "M6.4 10h3.6M8.2 8.2v3.6" }],
+        ["path", { d: "M14.8 11.4h.01M17.7 8.9h.01" }],
+    ],
+    convenience: [["path", { d: GEAR }], ["circle", { cx: 12, cy: 12, r: 3 }]],
+    advanced: [["path", { d: "M1.5 12.5H6L9.3 3.5L14.7 20.5L18 12.5H22.5" }]],
+};
+function LineIcon({ shapes }) {
+    return h("svg", { viewBox: "0 0 24 24", width: 20, height: 20, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none" } }, shapes.map(([shape, props], key) => h(shape, { key, ...props })));
+}
+// Steam's own pictures of L1 and R1: white shapes with the sign cut out, used as a
+// mask so that they take the text's colour. By name where Steam has no such picture.
+function BumperGlyph({ name }) {
+    const [missing, setMissing] = SP_REACT.useState(false);
+    if (missing)
+        return h("span", { style: { fontSize: "11px", fontWeight: "bold" } }, name.toUpperCase());
+    const url = `https://steamloopback.host/steaminputglyphs/sd_${name}.svg`;
+    return h("span", {
+        role: "img",
+        "aria-label": name.toUpperCase(),
+        style: { display: "block", width: "20px", height: "20px", flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / 20px 20px no-repeat` },
+    }, h("img", { src: url, alt: "", style: { display: "none" }, onError: () => setMissing(true) }));
+}
+// The Quick Access panel's own background.
+const PANEL_BACKGROUND = "rgb(14, 20, 27)";
+// No rounded corners: at Deck's 1.5 scale some of their half-clear pixels stayed on
+// screen where the focus had been (Screen Recorder).
+const STYLE = `
+.hangul-ime-tabs { display: flex; gap: 2px; margin: 0 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
+.hangul-ime-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center;
+    gap: calc(4px * (1 - var(--hangul-ime-fold, 0)));
+    color: #8b929a; border-bottom: 2px solid transparent; cursor: pointer; }
+.hangul-ime-tab-side { flex: 0 0 20px; align-self: center; color: #8b929a; }
+.hangul-ime-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex: none; height: calc(14px * (1 - var(--hangul-ime-fold, 0))); opacity: calc(1 - var(--hangul-ime-fold, 0)); }
+.hangul-ime-tab.hangul-ime-tab-on { color: #fff; border-bottom-color: #1a9fff; }
+.hangul-ime-tab.gpfocus { color: #0e141b; background: #fff; }
+.hangul-ime-tab-icon { position: relative; display: flex; flex: none; }
+.hangul-ime-tab-dot { position: absolute; left: 16.5px; top: 0; width: 6px; height: 6px; border-radius: 50%; background: #ffc107; box-shadow: 0 0 0 2px ${PANEL_BACKGROUND}; }
+.hangul-ime-tab.gpfocus .hangul-ime-tab-dot { box-shadow: 0 0 0 2px #fff; }
+.hangul-ime-tab-page { overflow-x: clip; }`;
+// What Steam's own tabs do: the next one's contents come in from its side. Theirs
+// also push the last one's out; here those are gone at once, so that focus never
+// has both to go to.
+const SLIDE_FROM = "40%";
+const SLIDE = { duration: 320, easing: "cubic-bezier(0, 0, 0.1, 1)" };
+// The tab last shown, across the panel's rebuilds (a picker over the Quick Access
+// menu takes the panel down) and sessions.
+const TAB_KEY = "hangul-ime-tab";
+function loadTab() {
+    try {
+        const saved = window.localStorage.getItem(TAB_KEY) ?? "";
+        return TABS.includes(saved) ? saved : TABS[0];
+    }
+    catch {
+        return TABS[0];
+    }
+}
+// As the panel shows, Steam puts focus somewhere by place before the button that
+// opened a picker has it back: that is no choice of a tab.
+const FOCUS_GUARD_MS = 300;
+const elements = {};
+// panel: the panel's element, once drawn. L1 and R1 anywhere in it are heard as
+// Steam's DOM event on it, as B is (dropEchoedBack in panel.ts).
+function useTab(panel) {
+    const [tab, setTab] = SP_REACT.useState(loadTab);
+    const show = (next) => {
+        setTab(next);
+        try {
+            window.localStorage.setItem(TAB_KEY, next);
+        }
+        catch {
+            // Only a convenience; the first tab shows next time.
+        }
+    };
+    SP_REACT.useEffect(() => {
+        const element = panel();
+        if (!element)
+            return undefined;
+        const onButton = (event) => {
+            const step = event.detail?.button === DFL.GamepadButton.BUMPER_LEFT ? -1
+                : event.detail?.button === DFL.GamepadButton.BUMPER_RIGHT ? 1 : 0;
+            if (!step)
+                return;
+            event.stopPropagation();
+            event.preventDefault();
+            const next = TABS[TABS.indexOf(tab) + step];
+            playTabSound(Boolean(next));
+            if (!next || !elements[next])
+                return;
+            // First, as the row focused now goes with its tab.
+            takeTabFocus(elements[next]);
+            show(next);
+        };
+        element.addEventListener("vgp_onbuttondown", onButton);
+        return () => element.removeEventListener("vgp_onbuttondown", onButton);
+    }, [tab]);
+    return [tab, show];
+}
+// The shown tab's contents, under the tabs. Only a change of tab moves them, not the
+// panel coming up or back from a picker.
+function TabPage({ tab, children }) {
+    const page = SP_REACT.useRef(null);
+    const last = SP_REACT.useRef(tab);
+    SP_REACT.useLayoutEffect(() => {
+        const step = TABS.indexOf(tab) - TABS.indexOf(last.current);
+        last.current = tab;
+        if (!step)
+            return;
+        page.current?.animate?.([
+            { transform: `translateX(${step > 0 ? "" : "-"}${SLIDE_FROM})`, opacity: 0 },
+            { transform: "none", opacity: 1 },
+        ], SLIDE);
+    }, [tab]);
+    return h("div", { className: "hangul-ime-tab-page" }, h("div", { key: tab, ref: page }, children));
+}
+// The names and the gap over them, folded away as the panel scrolls (--hangul-ime-fold,
+// 0 to 1, set as it scrolls). The row keeps its place in the panel with a margin as
+// tall as what is folded, so nothing under it moves but with the scrolling.
+const TAB_FOLD_PX = 18;
+const FOLD = "--hangul-ime-fold";
+// The shadow of the row pinned over the panel.
+const PINNED_SHADOW = "0 6px 8px -6px rgba(0, 0, 0, 0.6)";
+// The box that scrolls the panel, also while all of it fits.
+function scrollerOf(element) {
+    const view = element?.ownerDocument?.defaultView;
+    for (let node = element?.parentElement; node && view; node = node.parentElement) {
+        const overflow = view.getComputedStyle(node).overflowY;
+        if (overflow === "auto" || overflow === "scroll")
+            return node;
+    }
+    return null;
+}
+// The row pinned at the top of the panel. What TabRow needs for it:
+// rowRef: for the row's element.
+// stickAt: where the row rests under the scroller's top edge, under Decky's title;
+// null until that is measured, once, while nothing is pinned yet.
+// stuck: the panel is scrolled, with rows going up behind the row.
+function usePinnedTabs(tab) {
+    const rowRef = SP_REACT.useRef(null);
+    const [stickAt, setStickAt] = SP_REACT.useState(null);
+    const [stuck, setStuck] = SP_REACT.useState(false);
+    SP_REACT.useEffect(() => {
+        const row = rowRef.current;
+        const scroller = scrollerOf(row);
+        if (stickAt !== null || !row || !scroller)
+            return;
+        const top = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+        setStickAt(Math.max(Math.round(top), 0));
+    });
+    SP_REACT.useEffect(() => {
+        const scroller = scrollerOf(rowRef.current);
+        if (stickAt === null || !scroller)
+            return undefined;
+        // Rows Steam scrolls into view must not end up under the row: the scroller's
+        // scroll-padding-top keeps them below it. Given back as the panel goes:
+        // Decky's plugin list and other plugins' pages scroll in the same box.
+        const paddingBefore = scroller.style.scrollPaddingTop;
+        const check = () => {
+            const row = rowRef.current;
+            if (!row)
+                return;
+            row.style.setProperty(FOLD, String(tabsFold(scroller.scrollTop, TAB_FOLD_PX)));
+            scroller.style.scrollPaddingTop = `${row.offsetHeight}px`;
+            setStuck(scroller.scrollTop > 0);
+        };
+        check();
+        scroller.addEventListener("scroll", check, { passive: true });
+        return () => {
+            scroller.removeEventListener("scroll", check);
+            scroller.style.scrollPaddingTop = paddingBefore;
+        };
+    }, [stickAt]);
+    // Another tab: its page from the start, at once. Focus on the tabs scrolls there
+    // too (the group around the row), but a touch on one leaves the panel where it is.
+    const shown = SP_REACT.useRef(tab);
+    SP_REACT.useLayoutEffect(() => {
+        if (shown.current === tab)
+            return;
+        shown.current = tab;
+        scrollerOf(rowRef.current)?.scrollTo({ top: 0, behavior: "instant" });
+    }, [tab]);
+    return { rowRef, stickAt, stuck };
+}
+// shownAt: when the panel last showed or was built, as it is asked.
+// group: what goes around the row so that focus on it shows the top of the panel
+// (TopRow in panel.ts), which also unfolds the names.
+// warned: the tab with something to see to, where there is one: a dot over its
+// picture's corner, parted from it by a ring of what is behind the tab.
+// rowRef, stickAt, stuck: from usePinnedTabs. Pinned, the row reaches up to the
+// scroller's top edge (padding as tall as where it rests, as much negative margin):
+// Decky's title bar is transparent and lies over the scroller's first rows, and the
+// row covers what scrolls behind the title too.
+function TabRow({ tab, onTab, shownAt, group, warned, rowRef, stickAt = null, stuck = false }) {
+    const [drawnAt] = SP_REACT.useState(Date.now);
+    const onFocus = (id) => {
+        if (id !== tab && Date.now() - Math.max(drawnAt, shownAt()) >= FOCUS_GUARD_MS)
+            onTab(id);
+    };
+    // L1 and R1 at the ends: three tabs leave them room.
+    const side = (name) => h("div", { key: name, className: "hangul-ime-tab-side", "aria-hidden": true }, h(BumperGlyph, { name }));
+    const style = stickAt === null ? { marginBottom: "4px" } : {
+        position: "sticky", top: 0, zIndex: 3, paddingTop: `${stickAt}px`, marginTop: `${-stickAt}px`,
+        background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
+        marginBottom: `calc(4px + ${TAB_FOLD_PX}px * var(${FOLD}, 0))`,
+    };
+    return h("div", { ref: rowRef, style }, h("style", null, STYLE), group(h(DFL.Focusable, {
+        className: "hangul-ime-tabs",
+        role: "tablist",
+        "flow-children": "row",
+        // From below to the tab that is shown, not to the nearest.
+        navEntryPreferPosition: DFL.NavEntryPositionPreferences.PREFERRED_CHILD,
+    }, side("l1"), TABS.map((id) => h(DFL.Focusable, {
+        key: id,
+        ref: (element) => { elements[id] = element; },
+        className: id === tab ? "hangul-ime-tab hangul-ime-tab-on" : "hangul-ime-tab",
+        role: "tab",
+        "aria-selected": id === tab,
+        preferredFocus: id === tab,
+        noFocusRing: true,
+        onGamepadFocus: () => onFocus(id),
+        onActivate: () => onTab(id),
+        onClick: () => onTab(id),
+    }, h("div", { className: "hangul-ime-tab-icon" }, h(LineIcon, { shapes: ICONS[id] }), id === warned ? h("div", { className: "hangul-ime-tab-dot", role: "img", "aria-label": "경고" }) : null), h("div", { className: "hangul-ime-tab-label" }, TAB_NAMES[id]))), side("r1"))));
+}
+
+// The Quick Access panel, in three tabs (tabs.ts): a game's settings with its send
+// method, the convenience settings, and the advanced ones, with the focus handling
+// Steam's controller navigation needs.
 
 const BACKSPACE_HOLD_STEP_MS = 5;
 const BACKSPACE_HOLD_MIN_MS = 10;
@@ -2010,35 +2584,16 @@ const STATUS_ON_COLOR = "#4caf50";
 const STATUS_OFF_COLOR = "#c62828";
 const STATUS_IDLE_COLOR = "#8b929a";
 const STATUS_WARN_COLOR = "#ffc107";
-const ADVANCED_OPEN_KEY = "hangul-ime-advanced-open";
 const XIM_OPTION_SET = /(^|\s)XMODIFIERS=@im=hangulbridge(?=\s|$)/;
 const ACCOUNT_RETRY_MS = 3000;
 const NOT_LOGGED_IN_STEAM_ID = "76561197960265728"; // Steam reports this until login ends
 const isLoggedInSteamId = (id) => /^\d+$/.test(id ?? "") && BigInt(id) > BigInt(NOT_LOGGED_IN_STEAM_ID);
 const FIRST_SHORTCUT_APP_ID = 0x80000000;
 const LOCALE_OPTION_SET = /(^|\s)HOST_LC_ALL=ko_KR\.UTF-8(?=\s|$)/;
-// Leaves 16px between a section's dividing line and the next section's title.
-const SECTION_PULLED_UP = { marginTop: "-8.5px" };
-// The section right under the 고급 button, which has no dividing line above it.
-const SECTION_UNDER_BUTTON = { marginTop: "-16px" };
-// Notes of more than one line sit closer together than ordinary text.
-const NOTE_LINE_HEIGHT = "15px";
-function readAdvancedOpen() {
-    try {
-        return window.localStorage.getItem(ADVANCED_OPEN_KEY) === "1";
-    }
-    catch {
-        return false;
-    }
-}
-function saveAdvancedOpen(open) {
-    try {
-        window.localStorage.setItem(ADVANCED_OPEN_KEY, open ? "1" : "0");
-    }
-    catch {
-        /* it just opens closed next time */
-    }
-}
+// Notes are spaced as the descriptions of Steam's own rows: their lines, and the
+// room between a name and the note under it.
+const NOTE_LINE_HEIGHT = "16px";
+const NOTE_MARGIN_TOP = "4px";
 function registeredGames(state) {
     return Object.keys(state?.games ?? {}).sort();
 }
@@ -2049,32 +2604,100 @@ const RESTART_REASONS = {
     server: "입력 서버를 다시 시작했어요.",
     resumed: "일시 중지를 해제했어요.",
 };
-// Remote Play: the game runs on the host PC, which composes Hangul itself; here
-// only the Steam keyboard changes, the same for every game streamed.
-function RemotePlayRows({ hangulMode, onModeButton }) {
-    return [
-        h(DFL.PanelSectionRow, { key: "remoteStatus" }, h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: "#8b929a" } }, "리모트 플레이 중이에요.")),
-        h(DFL.PanelSectionRow, { key: "remoteMode" }, TopRow(h(DFL.Field, {
-            label: h("div", { style: { height: "36px", whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } }, h("div", null, "호스트 PC가 한글을 조합해요."), h("div", null, "전환 키는 오른쪽 Alt로 보내요.")),
-            ...VALUE_COLUMN,
-        }, columnValue(h(DFL.DialogButton, {
-            onClick: onModeButton,
-            style: { minWidth: "56px", width: "56px", height: "36px", padding: 0, fontSize: "20px" },
-        }, hangulMode ? "가" : "A"))))),
-    ];
+// why: what keeps the running game from working, where something does.
+function cardContent(state, { game, remotePlay, why }) {
+    const sign = (tone, title, ...notes) => ({ tone, title, notes, letter: false, switches: false });
+    // The game runs on the host PC, which composes Hangul itself; here only the Steam
+    // keyboard changes, the same for every game streamed, registered or not.
+    if (remotePlay)
+        return { tone: "on", title: "리모트 플레이 중", notes: ["호스트 PC가 한글을 조합해요.", "전환 키는 오른쪽 Alt로 보내요."], letter: true, switches: true };
+    if (!state)
+        return sign("idle", "상태 확인 중");
+    if (why.restart)
+        return sign("warn", "게임을 다시 실행해 주세요", RESTART_REASONS[why.restart] ?? RESTART_REASONS.server);
+    if (!game)
+        return sign("idle", "등록되지 않은 게임", "아래 버튼으로 등록할 수 있어요.");
+    if (why.unlinked)
+        return sign("warn", "실행 옵션이 빠져 있어요", "복구 후 게임을 다시 실행해 주세요.");
+    if (why.withoutWine)
+        return sign("warn", "Proton을 찾지 못했어요", "Proton 게임이 아니면 한글 입력이 제대로 되지 않아요.");
+    // Not with no game using physical keys in focus: the mode would not change, and
+    // the letter would only flicker.
+    const switches = Boolean(game.physical && state.xim_running && state.mode_switchable);
+    const card = (tone, title, ...notes) => ({ tone, title, notes, letter: true, switches });
+    if (state.paused)
+        return card("idle", "일시 중지 중");
+    if (!state.xim_running)
+        return card("idle", "입력 서버 준비 중");
+    if (!state.active)
+        return card("idle", "한글 입력 대기 중", "게임 화면으로 돌아가면 입력할 수 있어요.");
+    return card("on", "한글 입력 동작 중", switches ? toggleKeyHint(state) : "여기서는 한/영을 바꿀 수 없어요.");
 }
-function statusText(state, isEnabled, app) {
-    if (!app)
-        return "게임을 실행하면 여기서 켤 수 있어요.";
-    if (!isEnabled)
-        return "꺼져 있어요.";
-    if (state?.paused)
-        return "일시 중지 중이에요.";
-    if (state?.active && state?.xim_running)
-        return "한글 입력 동작 중이에요.";
-    if (!state?.xim_running)
-        return "입력 서버를 준비하는 중이에요.";
-    return "게임 화면으로 돌아가면 한글을 입력할 수 있어요.";
+// With no game running: what comes next, and a pause, which lasts until it is taken
+// back and would otherwise show only once a game runs. None of it is a fault, so
+// the tab is not dotted.
+function idleCardContent(state, registered) {
+    const sign = (title, ...notes) => ({ tone: "idle", title, notes, letter: false, switches: false });
+    if (!state)
+        return sign("상태 확인 중");
+    if (state.paused)
+        return sign("일시 중지 중", "고급 탭에서 해제할 수 있어요.");
+    if (!registered)
+        return sign("등록된 게임 없음", "게임을 추가하거나 실행해 주세요.");
+    return sign("실행 중인 게임 없음");
+}
+// The card's tones, and its edge with focus on it: at full strength, and at 30%
+// between breaths, as Screen Recorder's card has it.
+const CARD_TONES = {
+    on: { background: "rgba(26, 159, 255, 0.14)", edge: "#66c0f4", faint: "rgba(102, 192, 244, 0.3)" },
+    idle: { background: "rgba(255, 255, 255, 0.06)", edge: "#c7d5e0", faint: "rgba(199, 213, 224, 0.3)" },
+    warn: { background: "rgba(255, 193, 7, 0.12)", edge: STATUS_WARN_COLOR, faint: "rgba(255, 193, 7, 0.3)" },
+};
+const CARD_STYLE = `.hangul-ime-card { border: 2px solid transparent; }
+.hangul-ime-card.gpfocus { border-color: var(--hangul-ime-card-edge); animation: hangul-ime-card-breathe 1.8s ease-in-out infinite; }
+@keyframes hangul-ime-card-breathe { 50% { border-color: var(--hangul-ime-card-edge-faint); } }`;
+const CARD_SIGNS = {
+    idle: ["M12 1.5a10.5 10.5 0 1 0 0 21a10.5 10.5 0 1 0 0-21Z", "M12 11v6M12 7v.1"],
+    warn: ["M12 2.5 23 21.5H1Z", "M12 9.5v5.5M12 18.2v.1"],
+};
+// How Hangul input goes in the running game; a press switches Hangul and English.
+// focusable: not with no game running, where focus goes on to the rows under it.
+function StatusCard({ content, hangulMode, onSwitch, focusable = true }) {
+    const { tone, title, notes, letter, switches } = content;
+    const { background, edge, faint } = CARD_TONES[tone];
+    const press = () => { if (switches)
+        onSwitch(); };
+    const box = {
+        className: "hangul-ime-card",
+        style: {
+            display: "flex", alignItems: "center", gap: "12px", boxSizing: "border-box",
+            minHeight: "64px", padding: "8px 12px 8px 10px", margin: "8px 0 4px", borderRadius: "8px",
+            background, "--hangul-ime-card-edge": edge, "--hangul-ime-card-edge-faint": faint,
+        },
+    };
+    return h(focusable ? DFL.Focusable : "div", !focusable ? box : {
+        ...box,
+        role: "button",
+        "aria-disabled": !switches,
+        noFocusRing: true,
+        // Focusable even where a press does nothing: without anything to do on a press
+        // Steam takes it for a mere box, and focus on it would be lost as that changed.
+        focusable: true,
+        onOKActionDescription: switches ? "한/영 전환" : undefined,
+        onActivate: press,
+        onClick: press,
+    }, h("style", null, CARD_STYLE), h("div", {
+        style: {
+            display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+            width: "38px", height: "38px", borderRadius: "6px", fontSize: "22px", fontWeight: "bold",
+            ...(!letter ? { color: edge }
+                : switches ? { color: "#ffffff", background: "#1a9fff" }
+                    : { color: "rgba(255, 255, 255, 0.4)", background: "rgba(255, 255, 255, 0.08)" }),
+        },
+    }, letter ? (hangulMode ? "가" : "A")
+        : h("svg", { width: 24, height: 24, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" }, ...CARD_SIGNS[tone === "warn" ? "warn" : "idle"].map((d) => h("path", { key: d, d })))), h("div", { style: { flex: 1, minWidth: 0 } }, h("div", { style: { fontSize: "15px", lineHeight: "22px", fontWeight: "bold", color: tone === "warn" ? STATUS_WARN_COLOR : "#ffffff" } }, title), 
+    // By words: a line too long for the card does not break inside one.
+    ...notes.map((note) => h("div", { key: note, style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#b8bcbf", wordBreak: "keep-all" } }, note))));
 }
 function gameName(appId) {
     let overview = null;
@@ -2086,9 +2709,18 @@ function gameName(appId) {
     }
     return overview?.display_name || `앱 ID ${appId}`;
 }
+// When the game was last played, as Steam has it (seconds); 0 where it does not say.
+function gameLastPlayed(appId) {
+    try {
+        return Number(window.appStore?.GetAppOverviewByAppID?.(Number(appId))?.rt_last_time_played) || 0;
+    }
+    catch {
+        return 0;
+    }
+}
 function processStatus(process, state) {
     if (!state?.games?.[process.app_id])
-        return "토글 꺼짐";
+        return "등록 안 됨";
     // The input server is off: a game started now has to start again once it is on.
     if (state?.paused)
         return "일시 중지";
@@ -2096,7 +2728,7 @@ function processStatus(process, state) {
         return "재시작 필요";
     return process.has_xim_option ? "적용됨" : "재시작 필요";
 }
-// Every row's value sits centred in one column on the right.
+// Every row's value sits at the row's right end, where Steam's own rows have theirs.
 const VALUE_COLUMN = {
     childrenLayout: "inline",
     childrenContainerWidth: "min",
@@ -2105,26 +2737,33 @@ const VALUE_COLUMN = {
 function columnValue(value) {
     return h("div", {
         style: {
-            width: "80px",
             display: "flex",
-            justifyContent: "center",
+            justifyContent: "flex-end",
             alignItems: "center",
             whiteSpace: "nowrap",
         },
     }, value);
 }
+// Grey lines of small text, one under another.
+function noteLines(...lines) {
+    return h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } }, ...lines.map((line) => h("div", { key: line }, line)));
+}
 // A toggle's name with its grey note lines under it, all in the toggle's own row.
 function labelWithNote(title, ...lines) {
-    return h("div", { style: { whiteSpace: "nowrap" } }, h("div", null, title), h("div", { style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a", marginTop: "2px" } }, ...lines.map((line) => h("div", { key: line }, line))));
+    return h("div", { style: { whiteSpace: "nowrap" } }, h("div", null, title), h("div", { style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a", marginTop: NOTE_MARGIN_TOP } }, ...lines.map((line) => h("div", { key: line }, line))));
 }
 // Grey note lines closing a section, with the section's dividing line under them.
 function ClosingNote(...lines) {
-    return h(DFL.PanelSectionRow, null, h(DFL.Field, {
-        label: h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } }, ...lines.map((line) => h("div", { key: line }, line))),
-    }));
+    return h(DFL.PanelSectionRow, null, h(DFL.Field, { label: noteLines(...lines) }));
 }
+// No line under it: the advanced tab's lines are beside its headings (GroupHeading).
 function InfoRow({ label, value }) {
-    return h(DFL.PanelSectionRow, null, h(DFL.Field, { label, focusable: true, ...VALUE_COLUMN }, columnValue(value)));
+    return h(DFL.PanelSectionRow, null, h(DFL.Field, { label, focusable: true, bottomSeparator: "none", ...VALUE_COLUMN }, columnValue(value)));
+}
+// A group's name within a tab, with the line that parts it from the group above
+// going on beside it. The rows before and after it have 10px of their own.
+function GroupHeading({ title }) {
+    return h(DFL.PanelSectionRow, null, h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "7px 0 1px", whiteSpace: "nowrap", fontSize: "12px", fontWeight: "bold", lineHeight: "15px", color: "#8b929a" } }, title, h("div", { style: { flex: 1, height: "1px", background: "rgba(255, 255, 255, 0.1)" } })));
 }
 function StatusLight({ label, on, color }) {
     return h("span", { style: { display: "inline-flex", alignItems: "center", gap: "6px" } }, h("span", {
@@ -2136,28 +2775,44 @@ function StatusLight({ label, on, color }) {
         },
     }), label);
 }
-function LocaleOptionSection() {
-    const app = DFL.Router.MainRunningApp;
-    const appId = app?.appid;
+// A game as Steam's launch option calls take it: its id, and its type, which tells
+// a non-Steam game's options from a Steam game's.
+function steamAppOf(appId) {
+    let overview = null;
+    try {
+        overview = window.appStore?.GetAppOverviewByAppID?.(Number(appId));
+    }
+    catch {
+        /* taken as a Steam game */
+    }
+    return { appid: Number(appId), app_type: overview?.app_type };
+}
+const RESTART_NOTE = "게임을 다시 켜야 적용돼요.";
+// 한국어 환경으로 실행, for the game the game tab shows: a launch option of the game's
+// own, apart from the plugin's, so it is there for a game that is not registered too,
+// and for a registered one that does not run.
+// running: the game runs, and reads the option only as it starts again.
+// last: the tab ends with these rows, as it does for a game that is not registered;
+// a registered one's remove button comes after them.
+function LocaleOptionRows({ appId, running, last }) {
     // Read from the game's launch options each time, so that it also shows an edit
-    // made by hand. null until read, or when there is no game to read.
+    // made by hand. null until read.
     const [enabled, setEnabled] = SP_REACT.useState(null);
     const [changed, setChanged] = SP_REACT.useState(false);
     SP_REACT.useEffect(() => {
         let active = true;
         setEnabled(null);
         setChanged(false);
-        if (app) {
-            readLaunchOptions(app.appid, app.app_type === SHORTCUT_APP_TYPE)
-                .then((options) => { if (active)
-                setEnabled(LOCALE_OPTION_SET.test(options)); })
-                .catch(() => { });
-        }
+        const app = steamAppOf(appId);
+        readLaunchOptions(app.appid, app.app_type === SHORTCUT_APP_TYPE)
+            .then((options) => { if (active)
+            setEnabled(LOCALE_OPTION_SET.test(options)); })
+            .catch(() => { });
         return () => { active = false; };
     }, [appId]);
     const onChange = async (next) => {
         try {
-            await applyLocaleOption(app, next);
+            await applyLocaleOption(steamAppOf(appId), next);
             setEnabled(next);
             setChanged(true);
         }
@@ -2165,39 +2820,36 @@ function LocaleOptionSection() {
             /* the launch options stay as they were */
         }
     };
-    return h(DFL.PanelSection, { title: "실행 옵션" }, h(ToggleRow, {
-        label: labelWithNote("한국어 환경으로 실행", LOCALE_OPTION, "글자가 깨지면 켜주세요. 현재 게임에만 적용돼요."),
+    const restartNote = running && changed;
+    return h(SP_REACT.Fragment, null, h(ToggleRow, {
+        key: "locale",
+        label: labelWithNote("한국어 환경으로 실행", LOCALE_OPTION, "글자가 깨지면 켜주세요. 이 게임에만 적용돼요."),
         value: enabled === true,
         disabled: enabled === null,
         onChange,
-        separator: !changed,
-    }), changed && ClosingNote("게임을 다시 켜야 적용돼요."));
+        // No line where the tab ends, or where the note under it draws its own.
+        separator: !last && !restartNote,
+    }), restartNote ? h(SP_REACT.Fragment, { key: "restart" }, last ? noteRow(RESTART_NOTE) : ClosingNote(RESTART_NOTE)) : null);
 }
-function GameRow({ appId, running, onRemove }) {
-    return h(DFL.PanelSectionRow, null, h(DFL.Field, { label: gameName(appId), focusable: running, ...VALUE_COLUMN }, columnValue(running
-        ? "실행 중"
-        : h(DFL.DialogButton, {
-            onClick: () => onRemove(appId),
-            style: { minWidth: "64px", width: "auto", height: "32px", padding: "0 12px" },
-        }, "제거"))));
+// The game whose settings the game tab shows (gameToShow in pure.ts): the running
+// one, or one chosen in the tab's picker or just added. The choice is kept here, as
+// the panel is taken down while a dialog is over it, and forgotten as the panel is
+// opened anew: the running game shows then, and with none running, none.
+let chosenGame = null;
+// What could not be done, as last told: kept the same way, for the same time.
+let panelMessage = "";
+// The panel that is drawn now. A change begun before a dialog (a game added,
+// removed once confirmed) ends after the panel was built anew: its answer and its
+// message go to the new one.
+let livePanel = null;
+// The games to choose from, as the picker lists them: the registered ones and the
+// one that runs, that one first, then the one played last (gamesByRecent in pure.ts).
+function shownGameChoices(registered, runningAppId) {
+    const ids = runningAppId === null || registered.includes(runningAppId) ? registered : [...registered, runningAppId];
+    const games = ids.map((appId) => ({ appId, name: gameName(appId), playedAt: gameLastPlayed(appId) }));
+    return gamesByRecent(games, runningAppId)
+        .map((game) => ({ data: game.appId, label: game.name, about: game.appId === runningAppId ? ["실행 중"] : [] }));
 }
-function GameSection({ state, runningAppId, onRemove, onAdd }) {
-    const enabledApps = registeredGames(state);
-    const runningApps = new Set((state?.processes ?? []).map((process) => process.app_id));
-    if (runningAppId)
-        runningApps.add(runningAppId);
-    return h("div", { style: SECTION_PULLED_UP }, h(DFL.PanelSection, { title: `등록된 게임 (${enabledApps.length})` }, 
-    // With no game running, as the toggle above is for the running one.
-    !runningAppId && h(DFL.PanelSectionRow, { key: "add" }, h(DFL.ButtonItem, { layout: "below", disabled: !state, onClick: onAdd }, "게임 추가")), enabledApps.length === 0
-        ? ClosingNote("등록된 게임이 없어요.")
-        : enabledApps.map((appId) => h(GameRow, {
-            key: appId,
-            appId,
-            running: runningApps.has(appId),
-            onRemove,
-        }))));
-}
-// The ways of sending text, as the picker lists them, each with what it does.
 const SEND_METHOD_CHOICES = [
     { data: "ime", label: "기본 (IME)", about: ["조합 중인 글자를 게임 입력창에 보여 줘요.", "Windows와 같은 방식이에요."] },
     {
@@ -2238,6 +2890,18 @@ const MODAL_ECHO_MS = 150;
 const MODAL_RETURN_MS = 60000;
 function noteModalClosed() {
     modalClosedAt = Date.now();
+    dialogReturnDue = true;
+}
+// The panel is built anew once a dialog over it has closed, within tens of ms: the
+// first one built, this soon after, was not opened by hand. Any after it was, however
+// soon: out to Decky's plugin list and back takes less than this.
+const DIALOG_REBUILD_MS = 2000;
+let dialogReturnDue = false;
+// Whether the panel being built is that first one; asked once for each panel built.
+function takeDialogReturn(now) {
+    const due = dialogReturnDue;
+    dialogReturnDue = false;
+    return due && now - modalClosedAt < DIALOG_REBUILD_MS;
 }
 function modalEchoed(now) {
     return now - modalClosedAt < MODAL_RETURN_MS
@@ -2374,10 +3038,12 @@ function ChoicePicker({ closeModal, title, choices, selected, onPick }) {
         if (choice !== selected)
             onPick(choice);
     };
+    // None in use yet (a game to choose): focus on the first.
+    const focused = choices.some((choice) => choice.data === selected) ? selected : choices[0]?.data;
     return h(DFL.ModalRoot, { className: PICKER_CLASS, closeModal: close, onCancel: close }, h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "8px" } }, title), h(DFL.Focusable, { "flow-children": "column", style: { display: "flex", flexDirection: "column", gap: "4px" } }, ...choices.map((choice) => h(DFL.DialogButton, {
         key: choice.data,
         style: { padding: "8px 12px", minWidth: 0, width: "100%", textAlign: "left" },
-        autoFocus: choice.data === selected,
+        autoFocus: choice.data === focused,
         onClick: () => pick(choice.data),
     }, 
     // The mark has a place of its own on every choice, so the names line up.
@@ -2424,8 +3090,16 @@ function sendMethod(game) {
         return "paste";
     return game?.direct ? "direct" : "ime";
 }
+// Note lines in a row of their own, with no dividing line under it.
 function noteRow(...lines) {
-    return h(DFL.PanelSectionRow, null, h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } }, ...lines.map((line) => h("div", { key: line }, line))));
+    return h(DFL.PanelSectionRow, null, h(DFL.Field, { label: noteLines(...lines), bottomSeparator: "none" }));
+}
+// What went wrong, as a note in its own colour; lines too long for the panel wrap.
+function alertRow(color, ...lines) {
+    return h(DFL.PanelSectionRow, null, h(DFL.Field, {
+        label: h("div", { style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color } }, ...lines.map((line) => h("div", { key: line }, line))),
+        bottomSeparator: "none",
+    }));
 }
 // A setting in milliseconds, with - and + buttons on each side of its value.
 function MillisecondsStepper({ title, value, min, max, step, inUse, onChange }) {
@@ -2443,24 +3117,32 @@ function MillisecondsStepper({ title, value, min, max, step, inUse, onChange }) 
             label: h("span", { style: { whiteSpace: "nowrap" } }, title),
             bottomSeparator: "none",
         })),
-        h(DFL.PanelSectionRow, { key: "stepper" }, h(DFL.Focusable, {
+        h(DFL.PanelSectionRow, { key: "stepper" }, h(DFL.Field, { childrenLayout: "below", childrenContainerWidth: "max", bottomSeparator: "none" }, h(DFL.Focusable, {
             "flow-children": "row",
-            style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" },
+            style: { width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" },
         }, button("-", value - step), h("div", {
             style: { width: "64px", textAlign: "center", fontSize: "16px", color: inUse ? undefined : "#8b929a" },
-        }, known ? `${value} ms` : "..."), button("+", value + step))),
+        }, known ? `${value} ms` : "..."), button("+", value + step)))),
     ];
 }
 // A toggle with its name and note lines, in its own row.
-function ToggleRow({ label, value, disabled, onChange, separator }) {
-    return h(DFL.PanelSectionRow, null, h(DFL.Field, { label, bottomSeparator: separator ? "standard" : "none", ...VALUE_COLUMN }, columnValue(h("div", { style: { position: "relative", left: "3px" } }, h(DFL.Toggle, { value, disabled, onChange })))));
+// top: the first row of its tab to take focus, under some that take none (TopRow).
+function ToggleRow({ label, value, disabled, onChange, separator, top }) {
+    const row = h(DFL.Field, { label, bottomSeparator: separator ? "standard" : "none", ...VALUE_COLUMN }, columnValue(h(DFL.Toggle, { value, disabled, onChange })));
+    return h(DFL.PanelSectionRow, null, top ? TopRow(row) : row);
 }
 // A setting chosen from a list in a picker, with what the choice in use does under
 // it. A picker over the Quick Access menu hides it, and the panel is taken down and
 // built anew once it shows again; Steam then puts focus further down. The new
 // button takes it back once the menu shows.
-function PickerRow({ title, choices, selected, disabled, onPick }) {
-    const chosen = choices.find((choice) => choice.data === selected) ?? choices[0];
+// note: what stands under it in place of the choice's own lines; none for [].
+// placeholder: what the button says while `selected` is none of the choices; the
+// picker then marks none. Without it, the first choice stands for an unknown one.
+function PickerRow({ title, choices, selected, disabled, note, placeholder, onPick }) {
+    const found = choices.find((choice) => choice.data === selected);
+    const none = !found && placeholder !== undefined;
+    const chosen = found ?? choices[0];
+    const lines = note ?? chosen.about;
     const pickerButton = SP_REACT.useRef(null);
     SP_REACT.useEffect(() => {
         if (!pickerJustClosed() || pickerOpenedFor !== title)
@@ -2479,22 +3161,22 @@ function PickerRow({ title, choices, selected, disabled, onPick }) {
         DFL.showModal(h(ChoicePicker, {
             title,
             choices,
-            selected: chosen.data,
+            selected: none ? "" : chosen.data,
             onPick: (choice) => onPick(choice),
         }));
     };
-    return h(SP_REACT.Fragment, null, h(DFL.PanelSectionRow, { key: "picker" }, h(DFL.Field, {
+    return h(DFL.PanelSectionRow, null, h(DFL.Field, {
         label: title,
         childrenLayout: "below",
         childrenContainerWidth: "max",
         bottomSeparator: "none",
+        // What the chosen one does, and when it suits.
+        description: lines.length ? noteLines(...lines) : undefined,
     }, h("div", { ref: pickerButton, style: { width: "100%" } }, h(DFL.DialogButton, {
         style: PICKER_BUTTON,
         disabled,
         onClick: openPicker,
-    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, chosen.label), h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false })))))), 
-    // What the chosen one does, and when it suits.
-    h(SP_REACT.Fragment, { key: `about-${chosen.data}` }, noteRow(...chosen.about)));
+    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, none ? placeholder : chosen.label), h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false }))))));
 }
 // How the focused game gets the composition. Typing it as text and pasting are
 // toggles that exclude each other; with both off, the IME is used. The settings of
@@ -2609,68 +3291,93 @@ const ALL_TOGGLE_KEYS = TOGGLE_KEY_LABELS.map(([name]) => name);
 function chosenToggleKeys(state) {
     return state?.toggle_keys ?? ALL_TOGGLE_KEYS;
 }
-// The hint beside the 가/A button: the keys that switch, as chosen.
+// The card's hint: the keys that switch, as chosen.
 function toggleKeyHint(state) {
     const chosen = chosenToggleKeys(state);
     const names = TOGGLE_KEY_LABELS.filter(([name]) => chosen.includes(name)).map(([, , short]) => short);
-    return names.length ? ["전환 키", names.join(", ")] : ["가/A 버튼으로 전환해요."];
+    return names.length ? names.join(", ") : "이 카드를 눌러 전환해요.";
 }
-function ToggleKeySection({ state, onToggleKeyChange }) {
+function ToggleKeyRows({ state, onToggleKeyChange }) {
     const chosen = chosenToggleKeys(state);
-    return h("div", { style: SECTION_PULLED_UP }, h(DFL.PanelSection, { title: "한/영 전환 키" }, ...TOGGLE_KEY_LABELS.map(([name, label]) => h(ToggleRow, {
+    return h(SP_REACT.Fragment, null, h(GroupHeading, { key: "heading", title: "물리 키보드 한/영 전환 키" }), ...TOGGLE_KEY_LABELS.map(([name, label]) => h(ToggleRow, {
         key: name,
         label: h("span", { style: { whiteSpace: "nowrap" } }, label),
         value: chosen.includes(name),
         onChange: (enabled) => onToggleKeyChange(name, enabled),
-    })), ClosingNote("꺼 둔 키는 게임에 그대로 들어가요.", "모두 끄면 가/A 버튼이나 지구본 키로 바꿔요.", "Steam 가상 키보드는 한국어·영어 자판을", "함께 두면 지구본 키가 한/영 전환 키가 돼요.")));
+    })), h(DFL.PanelSectionRow, { key: "note" }, h(DFL.Field, {
+        label: noteLines("꺼 둔 키는 게임에 그대로 들어가요.", "모두 끄면 게임 탭의 카드나 지구본 키로 바꿔요."),
+        bottomSeparator: "none",
+    })));
 }
-// How the Steam keyboard's Hangul last came in: grey before any, green the usual
-// way, yellow the fallback, where Steam's own composing is read back.
-function SteamKeyboardLight({ path }) {
-    if (path === "readback")
+// How the Steam keyboard works: grey before any Hangul came in, green the usual way,
+// yellow with a fallback in use: Steam's own composing read back, or the globe key's
+// layout followed as it shows. A line under the lights then says which.
+function SteamKeyboardLight({ path, globe }) {
+    if (path === "readback" || globe)
         return h(StatusLight, { label: "Steam 가상 키보드 (예비)", color: STATUS_WARN_COLOR });
     return h(StatusLight, { label: "Steam 가상 키보드", color: path === "letters" ? STATUS_ON_COLOR : STATUS_IDLE_COLOR });
+}
+function fallbackNote(path, globe) {
+    if (path === "readback")
+        return globe ? "한글 입력과 지구본 키가 예비 방식이에요." : "한글 입력이 예비 방식이에요.";
+    return globe ? "지구본 키가 예비 방식이에요." : null;
 }
 // An arrow for a button that folds rows away: up while they show.
 function Chevron({ up }) {
     return h("svg", { viewBox: "0 0 24 24", width: 18, height: 18, style: { display: "block" } }, h("path", { d: up ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6", fill: "none", stroke: "currentColor",
         strokeWidth: 2.5, strokeLinecap: "round", strokeLinejoin: "round" }));
 }
-function AdvancedSections({ state, onPausedChange, onToggleKeyChange }) {
-    const [open, setOpen] = SP_REACT.useState(readAdvancedOpen);
+// The plus is cut out of the disc, so that it shows the button's own colour.
+const ADD_ICON_PATH = "M12 1.2a10.8 10.8 0 1 0 0 21.6a10.8 10.8 0 1 0 0-21.6ZM10.8 7.2a1.2 1.2 0 0 1 2.4 0v3.6h3.6a1.2 1.2 0 0 1 0 2.4h-3.6v3.6a1.2 1.2 0 0 1-2.4 0v-3.6H7.2a1.2 1.2 0 0 1 0-2.4h3.6Z";
+// The name of a button that registers a game, with a plus before it: both are
+// centred together, in the text's colour. The button that takes one out has none.
+function AddLabel({ name }) {
+    return iconLabel(name, { fill: "currentColor" }, h("path", { d: ADD_ICON_PATH, fillRule: "evenodd" }));
+}
+// The name of the button that puts the launch option back, with an arrow turning back.
+function RestoreLabel() {
+    return iconLabel("실행 옵션 복구", { fill: "none", stroke: "currentColor", strokeWidth: 2.6, strokeLinecap: "round", strokeLinejoin: "round" }, h("path", { d: "M3.6 3.4V9.4H9.6M3.9 9.2A8.7 8.7 0 1 1 3.4 13.6" }));
+}
+function iconLabel(name, look, shape) {
+    return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" } }, h("svg", { viewBox: "0 0 24 24", width: 15, height: 15, ...look, style: { display: "block", flexShrink: 0 } }, shape), name);
+}
+// A chat bubble with "한" cut out of it, as one path so that no font is needed
+// (the hole is the outline of Noto Sans CJK KR Bold). On the 24 grid the bubble
+// is 21 wide with 1.5 free above it, and its tail goes down to the bottom edge.
+const PLUGIN_ICON_PATH = "M6.86 1.5H17.14A5.36 5.36 0 0 1 22.5 6.86V14.24A5.36 5.36 0 0 1 17.14 19.6H11.63L6.67 23.79A0.9 0.9 0 0 1 5.21 22.95L5.81 19.5A5.36 5.36 0 0 1 1.5 14.24V6.86A5.36 5.36 0 0 1 6.86 1.5ZM9.88 7.5C8.03 7.5 6.71 8.51 6.71 9.97C6.71 11.45 8.03 12.45 9.88 12.45C11.72 12.45 13.04 11.45 13.04 9.97C13.04 8.51 11.72 7.5 9.88 7.5ZM9.88 8.9C10.7 8.9 11.27 9.28 11.27 9.97C11.27 10.68 10.7 11.05 9.88 11.05C9.06 11.05 8.49 10.68 8.49 9.97C8.49 9.28 9.06 8.9 9.88 8.9ZM14.36 4.25L14.36 13.86L16.21 13.86L16.21 9.7L17.92 9.7L17.92 8.17L16.21 8.17L16.21 4.25ZM8.96 4.22L8.96 5.6L6.09 5.6L6.09 7.05L13.66 7.05L13.66 5.6L10.79 5.6L10.79 4.22ZM7.92 13.14L7.92 16.9L16.67 16.9L16.67 15.41L9.78 15.41L9.78 13.14Z";
+// Decky's plugin list draws this beside the name, 1em tall in the text's colour.
+// The span is a flex box so that the icon has no line box around it: the list
+// centres it on the name's line.
+function PluginListIcon() {
+    return h("span", { style: { display: "flex" } }, h("svg", { viewBox: "0 0 24 24", width: "1em", height: "1em", fill: "currentColor", style: { display: "block" } }, h("path", { d: PLUGIN_ICON_PATH, fillRule: "evenodd" })));
+}
+// One section without a title, as the other tabs have, its groups under small
+// headings; the first needs none, as its rows say what they are.
+function AdvancedRows({ state, globe, onPausedChange }) {
+    const fallback = fallbackNote(state?.steam_keyboard_path, globe);
     const processes = state?.processes ?? [];
     // Pausing stops the input servers, which a connected game cannot survive: it
     // can crash, or hang as it quits. Only with no such game running.
     const gameConnected = processes.some((process) => process.has_xim_option);
     // A game that ran through the pause lost the input server and has to start again.
     const resumedInGame = Object.values(state?.restart_games ?? {}).includes("resumed");
-    const onToggle = () => {
-        saveAdvancedOpen(!open);
-        setOpen(!open);
-    };
-    const toggle = h("div", { key: "toggle", style: { marginTop: "-24px" } }, h(DFL.PanelSection, null, h(DFL.PanelSectionRow, null, h(DFL.ButtonItem, { layout: "below", bottomSeparator: open ? "none" : "standard", onClick: onToggle }, h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" } }, "고급", h(Chevron, { up: open }))))));
-    if (!open)
-        return toggle;
-    return [
-        toggle,
-        h("div", { key: "status", style: SECTION_UNDER_BUTTON }, h(DFL.PanelSection, { title: "상태" }, h(DFL.PanelSectionRow, null, h("div", { style: { display: "flex", gap: "20px", fontSize: "14px" } }, h(StatusLight, { label: "입력 서버", on: Boolean(state?.xim_running) }), h(SteamKeyboardLight, { path: state?.steam_keyboard_path }))), h(DFL.PanelSectionRow, null, h(DFL.Field, {
-            label: labelWithNote("일시 중지", "입력 서버와 포커스 감지를 꺼요.", resumedInGame ? "해제했으니 게임을 다시 실행해 주세요." : "게임을 끈 상태에서만 켤 수 있어요."),
-            ...VALUE_COLUMN,
-        }, columnValue(h("div", { style: { position: "relative", left: "3px" } }, h(DFL.Toggle, {
-            value: Boolean(state?.paused),
-            disabled: !state?.paused && gameConnected,
-            onChange: onPausedChange,
-        }))))))),
-        h("div", { key: "localeOption", style: SECTION_PULLED_UP }, h(LocaleOptionSection)),
-        h(ToggleKeySection, { key: "toggleKeys", state, onToggleKeyChange }),
-        h("div", { key: "processes", style: SECTION_PULLED_UP }, h(DFL.PanelSection, { title: `현재 프로세스 (${processes.length})` }, processes.length === 0
-            ? h(DFL.PanelSectionRow, null, h(DFL.Field, { label: h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: "#8b929a" } }, "실행 중인 게임 프로세스가 없어요.") }))
-            : processes.map((process) => h(InfoRow, {
-                key: process.pid,
-                label: process.name,
-                value: processStatus(process, state),
-            })))),
-    ];
+    return h(DFL.PanelSection, null, h(DFL.PanelSectionRow, { key: "status" }, h(DFL.Field, {
+        label: h("div", null, h("div", { style: { display: "flex", gap: "20px", fontSize: "14px", color: "#969696", whiteSpace: "nowrap" } }, h(StatusLight, { label: "입력 서버", on: Boolean(state?.xim_running) }), h(SteamKeyboardLight, { path: state?.steam_keyboard_path, globe })), fallback && h("div", { style: { marginTop: NOTE_MARGIN_TOP } }, noteLines(fallback))),
+        bottomSeparator: "none",
+    })), h(ToggleRow, {
+        key: "pause",
+        label: labelWithNote("일시 중지", "입력 서버와 포커스 감지를 꺼요.", resumedInGame ? "해제했으니 게임을 다시 실행해 주세요." : "게임을 끈 상태에서만 켤 수 있어요."),
+        value: Boolean(state?.paused),
+        disabled: !state?.paused && gameConnected,
+        onChange: onPausedChange,
+        top: true,
+    }), h(GroupHeading, { key: "processes", title: `현재 프로세스 (${processes.length})` }), processes.length === 0
+        ? h(DFL.PanelSectionRow, { key: "none" }, h(DFL.Field, { label: noteLines("실행 중인 게임 프로세스가 없어요."), bottomSeparator: "none" }))
+        : processes.map((process) => h(InfoRow, {
+            key: process.pid,
+            label: process.name,
+            value: processStatus(process, state),
+        })));
 }
 // The scrolling box around the panel: the Quick Access tab's, shared with Decky.
 function findScroller(element) {
@@ -2682,18 +3389,18 @@ function findScroller(element) {
     }
     return null;
 }
-// Focus on the 이 게임에서 사용 row shows the top of the panel, with the game's name
-// and status above it. The row scrolls by itself: Steam's own scroll to a focused
-// row would cut a smooth scroll of ours short, or jump past it.
-let useRowElement = null;
-// Rows at the top of the panel: with focus on one of them, the panel shows its top.
+// Rows at the top of the panel, the tabs, the card and the button under it, and a tab's
+// first toggle under a heading or the lights, which take no focus: with focus on one of
+// them, the panel shows its top, with what is above the row. The row scrolls
+// by itself: Steam's own scroll to a focused row would cut a smooth scroll of ours
+// short, or jump past it.
 const TOP_ROW_ATTR = "data-hangul-ime-top";
 function TopRow(child) {
-    return h("div", { [TOP_ROW_ATTR]: "", ref: (element) => { useRowElement = element; } }, h(DFL.Focusable, {
+    return h("div", { [TOP_ROW_ATTR]: "" }, h(DFL.Focusable, {
         "flow-children": "column",
         scrollIntoViewWhenChildFocused: "force",
         fnScrollIntoViewHandler: () => {
-            findScroller(useRowElement)?.scrollTo({ top: 0, behavior: "smooth" });
+            findScroller(panelTop)?.scrollTo({ top: 0, behavior: "smooth" });
             return true;
         },
     }, child));
@@ -2725,26 +3432,70 @@ function dropEchoedBack(event) {
     event.preventDefault();
 }
 function App() {
+    // The game chosen in the game tab. Opened anew, not built anew after a dialog:
+    // what was chosen and told in the last opening is forgotten, before either is read.
+    const [chosen, setChosen] = SP_REACT.useState(() => {
+        if (!takeDialogReturn(Date.now())) {
+            chosenGame = null;
+            panelMessage = "";
+        }
+        return chosenGame;
+    });
+    const chooseGame = (next) => {
+        chosenGame = next;
+        setChosen(next);
+    };
     const [state, setStateHere] = SP_REACT.useState(() => lastPanelState);
+    const [message, setMessageHere] = SP_REACT.useState(() => panelMessage);
+    // Also to the panel drawn now, where this one was taken down by a dialog since.
     const setState = (next) => {
         setLastPanelState(next);
         setStateHere(next);
+        if (livePanel && livePanel.state !== setStateHere)
+            livePanel.state(next);
     };
-    const [message, setMessage] = SP_REACT.useState("");
+    const setMessage = (text) => {
+        panelMessage = text;
+        setMessageHere(text);
+        if (livePanel && livePanel.message !== setMessageHere)
+            livePanel.message(text);
+    };
+    SP_REACT.useEffect(() => {
+        const here = { state: setStateHere, message: setMessageHere };
+        livePanel = here;
+        return () => { if (livePanel === here)
+            livePanel = null; };
+    }, []);
     const [opacityDraft, setOpacityDraft] = SP_REACT.useState(null);
     const app = DFL.Router.MainRunningApp;
     const appId = app?.appid ? String(app.appid) : null;
-    const game = appId ? state?.games?.[appId] : null;
+    // The game the game tab shows: the running one, until another is chosen there;
+    // with none running, none until one is chosen. Its settings can be changed while
+    // it does not run; the card at the top tells of the running one all the same.
+    // A game streamed in Remote Play runs on the host PC, under the same id as the
+    // one registered here: none runs here then, and that one is listed as any other.
+    const remotePlay = state?.remote_play != null;
+    const runningHere = remotePlay ? null : appId;
+    const registered = registeredGames(state);
+    const shownId = gameToShow(runningHere, registered, chosen);
+    const shownRunning = shownId !== null && shownId === runningHere;
+    const game = shownId ? state?.games?.[shownId] : null;
     const isEnabled = Boolean(game);
     // Running without the launch option, which the game reads only as it starts:
     // added while it ran, it needs a restart; otherwise the option was lost.
+    const runningGame = (appId ? state?.games?.[appId] : null) ?? null;
     const restartReason = appId ? state?.restart_games?.[appId] : undefined;
-    const needsRestart = Boolean(restartReason);
-    const unlinked = isEnabled && !needsRestart && state?.unlinked_game != null && String(state.unlinked_game) === String(appId);
+    const unlinked = runningGame !== null && !restartReason && state?.unlinked_game != null && String(state.unlinked_game) === String(appId);
     // Running long enough with no Wine program: not a Proton game, which the input
     // server cannot reach.
-    const withoutWine = isEnabled && !needsRestart && !unlinked && Boolean(state) && appId !== null
+    const withoutWine = runningGame !== null && !restartReason && !unlinked && Boolean(state)
         && runsWithoutWine(state.processes ?? [], appId, gameStartedAt.get(appId) ?? loadedAt, Date.now());
+    const [tab, setTab] = useTab(() => panelTop);
+    const pinnedTabs = usePinnedTabs(tab);
+    // A registered game that does not run, and lacks the launch option in this account.
+    const followedId = isEnabled && !shownRunning ? shownId : null;
+    const [lackingId, setLackingId] = SP_REACT.useState(null);
+    const lacking = followedId !== null && lackingId === followedId;
     SP_REACT.useEffect(() => {
         let active = true;
         const refresh = () => getState()
@@ -2756,6 +3507,11 @@ function App() {
         const timer = setInterval(refresh, 2000);
         return () => { active = false; clearInterval(timer); };
     }, []);
+    SP_REACT.useEffect(() => {
+        if (followedId === null)
+            return undefined;
+        return followLaunchOption(steamAppOf(followedId), (lacks) => setLackingId(lacks ? followedId : null));
+    }, [followedId]);
     // Note when the panel is built or shows again, and drop B echoed to it then.
     SP_REACT.useEffect(() => {
         panelShownAt = Date.now();
@@ -2788,9 +3544,11 @@ function App() {
         return backFromPicker ? undefined : resetPanelScroll();
     }, []);
     const onEnglishOnCloseChange = async (enabled) => {
-        setEnglishOnClose(enabled);
+        // The keyboard's own copy is the running game's.
+        if (shownRunning)
+            setEnglishOnClose(enabled);
         try {
-            setState(await setGameSetting(appId, "english_on_close", enabled));
+            setState(await setGameSetting(shownId, "english_on_close", enabled));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -2840,7 +3598,6 @@ function App() {
         }
     };
     const hangulMode = Boolean(state?.hangul_mode);
-    const remotePlay = state?.remote_play != null;
     const onModeButton = async () => {
         setState({ ...state, hangul_mode: !hangulMode });
         modeChosenWhileClosed();
@@ -2858,6 +3615,8 @@ function App() {
     // Added from the library, not running: the launch option is read as it starts.
     const onAddGame = async (game) => {
         setMessage("");
+        // Shown once it is registered, also by the panel built anew meanwhile.
+        chooseGame(String(game.appid));
         try {
             setState(await enableWithLaunchOption({ appid: game.appid, app_type: game.appType }, game.appid));
         }
@@ -2873,10 +3632,14 @@ function App() {
         DFL.showModal(h(AddGamePicker, { registered: new Set(registeredGames(state)), onPick: onAddGame }));
     };
     const onRemove = async (targetId) => {
+        if (modalEchoed(Date.now()))
+            return;
+        // Its settings go with it, and the launch option: asked once more.
+        if (!await confirmRemove(gameName(targetId)))
+            return;
         setMessage("");
         try {
-            const overview = window.appStore?.GetAppOverviewByAppID?.(Number(targetId));
-            await applyLaunchOptions({ appid: Number(targetId), app_type: overview?.app_type }, false);
+            await applyLaunchOptions(steamAppOf(targetId), false);
         }
         catch (error) {
             setMessage(`실행 옵션을 빼지 못했어요. 게임 속성에서 XMODIFIERS=@im=hangulbridge를 직접 지워 주세요: ${error?.message ?? error}`);
@@ -2885,7 +3648,7 @@ function App() {
             setState(await removeGame(targetId));
         }
         catch (error) {
-            setMessage(`제거하지 못했어요: ${error?.message ?? error}`);
+            setMessage(`등록을 해제하지 못했어요: ${error?.message ?? error}`);
         }
     };
     const onBackspaceHoldChange = async (milliseconds) => {
@@ -2906,7 +3669,7 @@ function App() {
     };
     const onWakeWaitChange = async (milliseconds) => {
         try {
-            setState(await setWakeWait(appId, milliseconds));
+            setState(await setWakeWait(shownId, milliseconds));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -2923,7 +3686,7 @@ function App() {
     const onMethodChange = async (method) => {
         setMessage("");
         try {
-            setState(await setSendMethod(appId, method));
+            setState(await setSendMethod(shownId, method));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -2932,7 +3695,7 @@ function App() {
     const onPasteModeChange = async (mode) => {
         setMessage("");
         try {
-            setState(await setPasteMode(appId, mode));
+            setState(await setPasteMode(shownId, mode));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -2941,109 +3704,129 @@ function App() {
     const onOptionToggle = (option) => async (enabled) => {
         setMessage("");
         try {
-            setState(await setGameInput(appId, option, enabled));
+            setState(await setGameInput(shownId, option, enabled));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
         }
     };
-    const onRestoreLaunchOption = async () => {
+    const onRestoreLaunchOption = (target) => async () => {
         setMessage("");
         try {
-            await applyLaunchOptions(app, true);
-            setState(await noteLaunchOptionAdded(appId));
+            await applyLaunchOptions(target, true);
+            setState(await noteLaunchOptionAdded(String(target.appid)));
         }
         catch (error) {
             setMessage(`복구하지 못했어요: ${error?.message ?? error}`);
         }
     };
-    const onUseToggle = async (enabled) => {
+    // Registers the running game, for both the Steam keyboard and a physical one.
+    const onUse = async () => {
         if (modalEchoed(Date.now()))
             return;
         setMessage("");
-        // Turned on for a game with no Wine program: asked once more, as it may not
-        // be a Proton game (or one only starting).
-        if (enabled && !isEnabled && !hasWineProgram(state?.processes ?? [], appId) && !await confirmWithoutWine())
+        // A game with no Wine program: asked once more, as it may not be a Proton
+        // game (or one only starting).
+        if (!hasWineProgram(state?.processes ?? [], appId) && !await confirmWithoutWine())
             return;
         try {
-            if (enabled && !isEnabled)
-                setState(await enableWithLaunchOption(app, appId));
-            else {
-                if (enabled !== isEnabled)
-                    await applyLaunchOptions(app, enabled);
-                setState(await setGameEnabled(appId, enabled));
-            }
+            setState(await enableWithLaunchOption(app, appId));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
         }
     };
-    return h("div", { ref: (element) => { panelTop = element; } }, h(DFL.PanelSection, { title: app?.display_name || "한글 입력" }, remotePlay ? RemotePlayRows({ hangulMode, onModeButton }) : null, remotePlay ? null : needsRestart
-        ? h(DFL.PanelSectionRow, null, h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: STATUS_WARN_COLOR } }, h("div", null, RESTART_REASONS[restartReason] ?? RESTART_REASONS.server), h("div", null, "게임을 다시 실행해 주세요.")))
-        : unlinked
-            ? h(DFL.PanelSectionRow, null, h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: STATUS_WARN_COLOR } }, h("div", null, "실행 옵션이 적용되지 않았어요."), h("div", null, "복구 후 게임을 다시 실행해 주세요.")))
-            : withoutWine
-                ? h(DFL.PanelSectionRow, null, h("div", { style: { fontSize: "12px", color: STATUS_WARN_COLOR } }, h("div", null, "Proton(Wine) 프로그램을 찾지 못했어요."), h("div", null, "Proton 게임이 아니면 한글 입력이 제대로 되지 않아요.")))
-                : h(DFL.PanelSectionRow, null, h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: "#8b929a" } }, statusText(state, isEnabled, app))), !remotePlay && unlinked && h(DFL.PanelSectionRow, null, h("div", { [TOP_ROW_ATTR]: "" }, h(DFL.ButtonItem, { layout: "below", onClick: onRestoreLaunchOption }, "실행 옵션 복구"))), message && h(DFL.PanelSectionRow, null, h("div", { style: { fontSize: "12px" } }, message)), !remotePlay && h(DFL.PanelSectionRow, null, TopRow(h(DFL.Field, {
-        label: h("span", { style: { whiteSpace: "nowrap" } }, "이 게임에서 사용"),
-        bottomSeparator: isEnabled ? "none" : "standard",
-        ...VALUE_COLUMN,
-    }, columnValue(h("div", { style: { position: "relative", left: "3px" } }, h(DFL.Toggle, {
-        value: isEnabled,
-        disabled: !app,
-        onChange: onUseToggle,
-    })))))), !remotePlay && isEnabled && h(ToggleRow, {
-        label: labelWithNote("키보드 닫으면 영문으로", "조작키가 한글로 바뀌지 않게 해요.", "다시 열면 이전 한/영 상태로 돌아가요."),
-        value: game?.english_on_close ?? true,
-        onChange: onEnglishOnCloseChange,
-    }), !remotePlay && isEnabled && h(DFL.PanelSectionRow, null, h("div", { style: { marginTop: "-8px" } }, h(DFL.Field, {
-        // As tall as the button beside it, so the text sits at the top.
-        label: h("div", { style: { height: "36px", whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } }, ...toggleKeyHint(state).map((line) => h("div", { key: line }, line))),
-        ...VALUE_COLUMN,
-    }, columnValue(h(DFL.DialogButton, {
-        // Off with no game using physical keys in focus: the mode
-        // would not change, and the button would only flicker.
-        disabled: !game?.physical || !state?.xim_running || !state?.mode_switchable,
-        onClick: onModeButton,
-        style: { minWidth: "56px", width: "56px", height: "36px", padding: 0, fontSize: "20px" },
-    }, hangulMode ? "가" : "A"))))), !remotePlay && isEnabled && h(SendMethodRows, { state, game, isEnabled, ...{
-            onMethodChange,
-            onHoldChange: onBackspaceHoldChange,
-            onEraseTextChange: onOptionToggle("erase_text"),
-            onPasteGapChange,
-            onPasteModeChange,
-            onPastePreviewChange: onOptionToggle("paste_preview"),
-            onImeWakeChange: onOptionToggle("ime_wake"),
-            onEnterCommitChange: onOptionToggle("enter_commit"),
-            onWakeWaitChange,
-        } })), h("div", { style: SECTION_PULLED_UP }, h(DFL.PanelSection, { title: "편의 기능" }, h(DFL.PanelSectionRow, null, h(DFL.Field, {
-        label: h("span", { style: { whiteSpace: "nowrap" } }, "엔터 눌러도 키보드 유지"),
-        bottomSeparator: "none",
-        ...VALUE_COLUMN,
-    }, columnValue(h("div", { style: { position: "relative", left: "3px" } }, h(DFL.Toggle, {
-        value: state?.keep_keyboard_on_enter ?? true,
-        onChange: onKeepKeyboardChange,
-    }))))), h(DFL.PanelSectionRow, null, h(DFL.SliderField, {
-        label: `키보드 불투명도 (${opacity}%)`,
-        value: opacity,
-        min: KEYBOARD_OPACITY_MIN,
-        max: KEYBOARD_OPACITY_MAX,
-        step: KEYBOARD_OPACITY_STEP,
-        bottomSeparator: opacityInUse ? "none" : "standard",
-        onChange: onOpacityChange,
-    })), 
-    // Only while the keyboard is see-through, which is when it matters.
-    opacityInUse && h(ToggleRow, {
-        label: labelWithNote("데스크톱 모드에서 끄기", "키보드 불투명도를 게임 모드에만 적용해요."),
-        value: Boolean(state?.opacity_off_on_desktop),
-        onChange: onOpacityOffOnDesktopChange,
-        // The line above the 고급 button, as the slider draws when this is hidden.
-        separator: true,
-    }))), h(AdvancedSections, {
-        state,
-        onPausedChange,
-        onToggleKeyChange,
-    }), h(GameSection, { state, runningAppId: appId, onRemove, onAdd: openAddPicker }));
+    const gameChoices = shownGameChoices(registered, runningHere);
+    // The card at the game tab's top; the tab is dotted, whichever shows, while it warns.
+    const gameRuns = remotePlay || appId !== null;
+    const card = gameRuns
+        ? cardContent(state, { game: runningGame, remotePlay, why: { restart: restartReason, unlinked, withoutWine } })
+        : idleCardContent(state, registered.length);
+    // The buttons for the running game, under its card: not in Remote Play, where the
+    // host composes.
+    const runningButtons = runningHere !== null;
+    // A registered game's settings: the running one's, or another's while it does not run.
+    const settingRows = isEnabled;
+    const gameNote = shownId === null ? ["등록된 게임의 설정을 확인하고 바꿀 수 있어요."]
+        : shownRunning || !isEnabled ? []
+            : lacking ? ["이 계정에서 실행 옵션이 빠져 있어요."]
+                : [remotePlay ? "이 기기에서 실행할 때 쓰는 설정이에요." : "실행 중이 아니에요. 설정은 바꿀 수 있어요."];
+    const pages = {
+        game: () => h(DFL.PanelSection, null, h(DFL.PanelSectionRow, { key: "card" }, TopRow(h(StatusCard, {
+            content: card,
+            hangulMode,
+            onSwitch: onModeButton,
+            focusable: gameRuns,
+        }))), runningButtons && unlinked && h(DFL.PanelSectionRow, { key: "restore" }, TopRow(h(DFL.ButtonItem, { layout: "below", onClick: onRestoreLaunchOption(app) }, h(RestoreLabel, null)))), 
+        // Registered, the game's settings follow at once: it is taken out with the
+        // button at the tab's end.
+        runningButtons && state !== null && !runningGame && h(DFL.PanelSectionRow, { key: "use" }, TopRow(h(DFL.ButtonItem, { layout: "below", disabled: !app, onClick: onUse }, h(AddLabel, { name: "이 게임 등록" })))), gameChoices.length
+            ? h(PickerRow, {
+                key: "game",
+                title: "게임",
+                choices: gameChoices,
+                selected: shownId ?? "",
+                // With no game running, none is shown until one is chosen.
+                placeholder: "설정할 게임 선택",
+                // Nothing else to choose: the running game's name only.
+                disabled: shownId !== null && gameChoices.length < 2,
+                note: gameNote,
+                onPick: chooseGame,
+            })
+            // With no game running the card says so.
+            : gameRuns && noteRow("등록된 게임이 없어요.", "게임을 실행하면 여기서 등록할 수 있어요."), lacking && h(DFL.PanelSectionRow, { key: "restore-shown" }, h(DFL.ButtonItem, { layout: "below", onClick: onRestoreLaunchOption(steamAppOf(shownId)) }, h(RestoreLabel, null))), 
+        // With no game running: the running one is registered with its own button.
+        !appId && h(DFL.PanelSectionRow, { key: "add" }, h(DFL.ButtonItem, { layout: "below", disabled: !state, onClick: openAddPicker }, h(AddLabel, { name: "게임 추가" }))), settingRows && h(ToggleRow, {
+            label: labelWithNote("키보드 닫으면 영문으로", "조작키가 한글로 바뀌지 않게 해요.", "다시 열면 이전 한/영 상태로 돌아가요."),
+            value: game?.english_on_close ?? true,
+            onChange: onEnglishOnCloseChange,
+            separator: true,
+        }), settingRows && h(SendMethodRows, { state, game, isEnabled, ...{
+                onMethodChange,
+                onHoldChange: onBackspaceHoldChange,
+                onEraseTextChange: onOptionToggle("erase_text"),
+                onPasteGapChange,
+                onPasteModeChange,
+                onPastePreviewChange: onOptionToggle("paste_preview"),
+                onImeWakeChange: onOptionToggle("ime_wake"),
+                onEnterCommitChange: onOptionToggle("enter_commit"),
+                onWakeWaitChange,
+            } }), 
+        // For any game shown, registered or not.
+        shownId !== null && h(LocaleOptionRows, { key: `locale-${shownId}`, appId: shownId, running: shownRunning, last: !settingRows }), 
+        // For the running game too, which is told to start again as it is taken out.
+        settingRows && h(DFL.PanelSectionRow, { key: "remove" }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => onRemove(shownId) }, "이 게임 등록 해제"))),
+        convenience: () => h(DFL.PanelSection, null, h(GroupHeading, { title: "Steam 가상 키보드" }), 
+        // No line under it: the headings of this tab have them.
+        h(ToggleRow, {
+            label: labelWithNote("Enter 눌러도 키보드 유지", "Enter를 눌러도 키보드를 닫지 않아요.", "채팅을 이어서 칠 때 편해요."),
+            value: state?.keep_keyboard_on_enter ?? true,
+            onChange: onKeepKeyboardChange,
+            top: true,
+        }), h(DFL.PanelSectionRow, null, h(DFL.SliderField, {
+            label: `키보드 불투명도 (${opacity}%)`,
+            value: opacity,
+            min: KEYBOARD_OPACITY_MIN,
+            max: KEYBOARD_OPACITY_MAX,
+            step: KEYBOARD_OPACITY_STEP,
+            bottomSeparator: "none",
+            onChange: onOpacityChange,
+        })), 
+        // Only while the keyboard is see-through, which is when it matters.
+        opacityInUse && h(ToggleRow, {
+            label: labelWithNote("데스크톱 모드에서 끄기", "키보드 불투명도를 게임 모드에만 적용해요."),
+            value: Boolean(state?.opacity_off_on_desktop),
+            onChange: onOpacityOffOnDesktopChange,
+        }), h(ToggleKeyRows, { key: "toggleKeys", state, onToggleKeyChange })),
+        advanced: () => h(AdvancedRows, {
+            globe: globeFallback,
+            state,
+            onPausedChange,
+        }),
+    };
+    return h("div", { ref: (element) => { panelTop = element; } }, h(TabRow, { tab, onTab: setTab, shownAt: () => panelShownAt, group: TopRow, warned: card.tone === "warn" ? "game" : undefined, ...pinnedTabs }), 
+    // What could not be done, over any tab.
+    message ? h(DFL.PanelSection, null, alertRow(undefined, message)) : null, h(TabPage, { tab }, pages[tab]()));
 }
 // A game turned on: the launch option added, then the game registered. If the backend
 // does not take it, the option added here is taken out again, so that the game is not
@@ -3060,6 +3843,24 @@ async function enableWithLaunchOption(app, appId) {
         throw error;
     }
 }
+// Asked before a registered game is taken out: guarded as the question below is.
+function confirmRemove(name) {
+    return new Promise((resolve) => {
+        const answer = (yes) => () => {
+            noteModalClosed();
+            resolve(yes && Date.now() - modalShownAt >= OPEN_ECHO_MS);
+        };
+        guardOpenEcho();
+        DFL.showModal(h(DFL.ConfirmModal, {
+            strTitle: "이 게임의 등록을 해제할까요?",
+            strDescription: `이 계정에서 ${name}의 등록과 실행 옵션의 XMODIFIERS를 지워요. 다른 계정에도 등록된 게임이면 설정은 남아요.`,
+            strOKButtonText: "해제",
+            strCancelButtonText: "취소",
+            onOK: answer(true),
+            onCancel: answer(false),
+        }));
+    });
+}
 // Asked as a game with no Wine program is turned on: true to go on. Guarded as the
 // picker is, as it opens (guardOpenEcho) and as it closes (modalEchoed); an answer
 // that comes too soon after it appeared is the A that opened it, and turns nothing
@@ -3073,8 +3874,8 @@ function confirmWithoutWine() {
         guardOpenEcho();
         DFL.showModal(h(DFL.ConfirmModal, {
             strTitle: "Proton 게임이 아닐 수 있어요",
-            strDescription: "이 게임에서 Proton(Wine) 프로그램을 찾지 못했어요. Proton 게임이 아니면(Linux 게임, Flatpak 앱 등) 한글 입력이 제대로 되지 않을 수 있어요. 그래도 사용할까요?",
-            strOKButtonText: "사용",
+            strDescription: "이 게임에서 Proton(Wine) 프로그램을 찾지 못했어요. Proton 게임이 아니면(Linux 게임, Flatpak 앱 등) 한글 입력이 제대로 되지 않을 수 있어요. 그래도 등록할까요?",
+            strOKButtonText: "등록",
             strCancelButtonText: "취소",
             onOK: answer(true),
             onCancel: answer(false),
@@ -3140,7 +3941,7 @@ var index = definePlugin(() => {
         // the back button without a second Title class (its padding and shadow) inside.
         titleView: h("div", { style: { flex: 0.9 } }, "한글 IME"),
         content: h(App, null),
-        icon: h("span", { style: { fontWeight: "bold" } }, "한"),
+        icon: h(PluginListIcon, null),
         onDismount() {
             stopSteamEvents();
             removePickerStyle();

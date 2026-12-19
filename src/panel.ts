@@ -1,16 +1,18 @@
-// The Quick Access panel: the game's settings, the send method, and the
-// convenience settings, with the focus handling Steam's controller navigation needs.
+// The Quick Access panel, in three tabs (tabs.ts): a game's settings with its send
+// method, the convenience settings, and the advanced ones, with the focus handling
+// Steam's controller navigation needs.
 import { ButtonItem, ConfirmModal, DialogButton, Field, Focusable, ModalRoot, PanelSection, PanelSectionRow, Router, SliderField, Toggle, findSP, showModal } from "@decky/ui";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getState, noteLaunchOptionAdded, removeGame, setBackspaceHold, setGameEnabled, setGameInput, setGameSetting, setHangulMode, setKeepKeyboard, setOpacity, setOpacityOffOnDesktop, setPasteGap, setPasteMode, setPaused, setSendMethod, setToggleKey, setWakeWait } from "./backend";
 import type { AppId, GameProcess, GameSettings, PanelState } from "./backend";
-import { modeChosenWhileClosed, setEnglishOnClose, toggleHostWhenPanelCloses } from "./keyboard";
+import { globeFallback, modeChosenWhileClosed, setEnglishOnClose, toggleHostWhenPanelCloses } from "./keyboard";
 import { KEYBOARD_OPACITY_MAX, KEYBOARD_OPACITY_MIN, KEYBOARD_OPACITY_STEP, applyKeyboardOpacity, followOpacitySettings, setKeyboardOpacity } from "./opacity";
-import { LOCALE_OPTION, hasWineProgram, pasteMode, runsWithoutWine } from "./pure";
+import { LOCALE_OPTION, gameToShow, gamesByRecent, hasWineProgram, pasteMode, runsWithoutWine } from "./pure";
 import type { GameChoice } from "./pure";
 import { SHORTCUT_APP_TYPE, h, lastPanelState, setKeepKeyboardOnEnter, setLastPanelState } from "./shared";
-import { applyLaunchOptions, applyLocaleOption, gameStartedAt, loadedAt, protonGames, readLaunchOptions, steamDocuments, takeSteamFocus } from "./steam-internals";
+import { applyLaunchOptions, applyLocaleOption, followLaunchOption, gameStartedAt, loadedAt, protonGames, readLaunchOptions, steamDocuments, takeSteamFocus } from "./steam-internals";
 import type { SteamApp } from "./steam-internals";
+import { TabPage, TabRow, usePinnedTabs, useTab } from "./tabs";
 
 // The panel's state: none until the backend first answers.
 type State = PanelState | null;
@@ -48,37 +50,16 @@ export const STATUS_ON_COLOR = "#4caf50";
 export const STATUS_OFF_COLOR = "#c62828";
 export const STATUS_IDLE_COLOR = "#8b929a";
 export const STATUS_WARN_COLOR = "#ffc107";
-export const ADVANCED_OPEN_KEY = "hangul-ime-advanced-open";
 export const XIM_OPTION_SET = /(^|\s)XMODIFIERS=@im=hangulbridge(?=\s|$)/;
 export const ACCOUNT_RETRY_MS = 3000;
 export const NOT_LOGGED_IN_STEAM_ID = "76561197960265728";  // Steam reports this until login ends
 export const isLoggedInSteamId = (id: string | undefined): boolean => /^\d+$/.test(id ?? "") && BigInt(id!) > BigInt(NOT_LOGGED_IN_STEAM_ID);
 export const FIRST_SHORTCUT_APP_ID = 0x80000000;
 export const LOCALE_OPTION_SET = /(^|\s)HOST_LC_ALL=ko_KR\.UTF-8(?=\s|$)/;
-// Leaves 16px between a section's dividing line and the next section's title.
-export const SECTION_PULLED_UP = { marginTop: "-8.5px" };
-// The section right under the 고급 button, which has no dividing line above it.
-export const SECTION_UNDER_BUTTON = { marginTop: "-16px" };
-// Notes of more than one line sit closer together than ordinary text.
-export const NOTE_LINE_HEIGHT = "15px";
-
-export function readAdvancedOpen() {
-    try {
-        return window.localStorage.getItem(ADVANCED_OPEN_KEY) === "1";
-    }
-    catch {
-        return false;
-    }
-}
-
-export function saveAdvancedOpen(open: boolean) {
-    try {
-        window.localStorage.setItem(ADVANCED_OPEN_KEY, open ? "1" : "0");
-    }
-    catch {
-        /* it just opens closed next time */
-    }
-}
+// Notes are spaced as the descriptions of Steam's own rows: their lines, and the
+// room between a name and the note under it.
+export const NOTE_LINE_HEIGHT = "16px";
+export const NOTE_MARGIN_TOP = "4px";
 
 export function registeredGames(state: State) {
     return Object.keys(state?.games ?? {}).sort();
@@ -92,34 +73,109 @@ export const RESTART_REASONS: Record<string, string> = {
     resumed: "일시 중지를 해제했어요.",
 };
 
-// Remote Play: the game runs on the host PC, which composes Hangul itself; here
-// only the Steam keyboard changes, the same for every game streamed.
-export function RemotePlayRows({ hangulMode, onModeButton }: { hangulMode: boolean; onModeButton: () => void }) {
-    return [
-        h(PanelSectionRow, { key: "remoteStatus" },
-            h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: "#8b929a" } },
-                "리모트 플레이 중이에요.")),
-        h(PanelSectionRow, { key: "remoteMode" }, TopRow(
-            h(Field, {
-                label: h("div", { style: { height: "36px", whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } },
-                    h("div", null, "호스트 PC가 한글을 조합해요."),
-                    h("div", null, "전환 키는 오른쪽 Alt로 보내요.")),
-                ...VALUE_COLUMN,
-            },
-                columnValue(h(DialogButton, {
-                    onClick: onModeButton,
-                    style: { minWidth: "56px", width: "56px", height: "36px", padding: 0, fontSize: "20px" },
-                }, hangulMode ? "가" : "A"))))),
-    ];
+// What the card at the top of the game tab tells, of the running game only.
+export interface CardContent {
+    tone: "on" | "idle" | "warn";
+    title: string;
+    notes: string[];
+    // With the mode's letter, or a sign in its place: where the mode tells nothing.
+    letter: boolean;
+    // Whether a press switches Hangul and English; the letter is faint where not.
+    switches: boolean;
 }
 
-export function statusText(state: State, isEnabled: boolean, app: SteamApp): string {
-    if (!app) return "게임을 실행하면 여기서 켤 수 있어요.";
-    if (!isEnabled) return "꺼져 있어요.";
-    if (state?.paused) return "일시 중지 중이에요.";
-    if (state?.active && state?.xim_running) return "한글 입력 동작 중이에요.";
-    if (!state?.xim_running) return "입력 서버를 준비하는 중이에요.";
-    return "게임 화면으로 돌아가면 한글을 입력할 수 있어요.";
+// why: what keeps the running game from working, where something does.
+export function cardContent(state: State, { game, remotePlay, why }: {
+    game: GameSettings | null; remotePlay: boolean;
+    why: { restart?: string; unlinked?: boolean; withoutWine?: boolean };
+}): CardContent {
+    const sign = (tone: "idle" | "warn", title: string, ...notes: string[]): CardContent => ({ tone, title, notes, letter: false, switches: false });
+    // The game runs on the host PC, which composes Hangul itself; here only the Steam
+    // keyboard changes, the same for every game streamed, registered or not.
+    if (remotePlay) return { tone: "on", title: "리모트 플레이 중", notes: ["호스트 PC가 한글을 조합해요.", "전환 키는 오른쪽 Alt로 보내요."], letter: true, switches: true };
+    if (!state) return sign("idle", "상태 확인 중");
+    if (why.restart) return sign("warn", "게임을 다시 실행해 주세요", RESTART_REASONS[why.restart] ?? RESTART_REASONS.server);
+    if (!game) return sign("idle", "등록되지 않은 게임", "아래 버튼으로 등록할 수 있어요.");
+    if (why.unlinked) return sign("warn", "실행 옵션이 빠져 있어요", "복구 후 게임을 다시 실행해 주세요.");
+    if (why.withoutWine) return sign("warn", "Proton을 찾지 못했어요", "Proton 게임이 아니면 한글 입력이 제대로 되지 않아요.");
+    // Not with no game using physical keys in focus: the mode would not change, and
+    // the letter would only flicker.
+    const switches = Boolean(game.physical && state.xim_running && state.mode_switchable);
+    const card = (tone: "on" | "idle", title: string, ...notes: string[]): CardContent => ({ tone, title, notes, letter: true, switches });
+    if (state.paused) return card("idle", "일시 중지 중");
+    if (!state.xim_running) return card("idle", "입력 서버 준비 중");
+    if (!state.active) return card("idle", "한글 입력 대기 중", "게임 화면으로 돌아가면 입력할 수 있어요.");
+    return card("on", "한글 입력 동작 중", switches ? toggleKeyHint(state) : "여기서는 한/영을 바꿀 수 없어요.");
+}
+
+// With no game running: what comes next, and a pause, which lasts until it is taken
+// back and would otherwise show only once a game runs. None of it is a fault, so
+// the tab is not dotted.
+export function idleCardContent(state: State, registered: number): CardContent {
+    const sign = (title: string, ...notes: string[]): CardContent => ({ tone: "idle", title, notes, letter: false, switches: false });
+    if (!state) return sign("상태 확인 중");
+    if (state.paused) return sign("일시 중지 중", "고급 탭에서 해제할 수 있어요.");
+    if (!registered) return sign("등록된 게임 없음", "게임을 추가하거나 실행해 주세요.");
+    return sign("실행 중인 게임 없음");
+}
+
+// The card's tones, and its edge with focus on it: at full strength, and at 30%
+// between breaths, as Screen Recorder's card has it.
+const CARD_TONES = {
+    on: { background: "rgba(26, 159, 255, 0.14)", edge: "#66c0f4", faint: "rgba(102, 192, 244, 0.3)" },
+    idle: { background: "rgba(255, 255, 255, 0.06)", edge: "#c7d5e0", faint: "rgba(199, 213, 224, 0.3)" },
+    warn: { background: "rgba(255, 193, 7, 0.12)", edge: STATUS_WARN_COLOR, faint: "rgba(255, 193, 7, 0.3)" },
+};
+const CARD_STYLE = `.hangul-ime-card { border: 2px solid transparent; }
+.hangul-ime-card.gpfocus { border-color: var(--hangul-ime-card-edge); animation: hangul-ime-card-breathe 1.8s ease-in-out infinite; }
+@keyframes hangul-ime-card-breathe { 50% { border-color: var(--hangul-ime-card-edge-faint); } }`;
+const CARD_SIGNS = {
+    idle: ["M12 1.5a10.5 10.5 0 1 0 0 21a10.5 10.5 0 1 0 0-21Z", "M12 11v6M12 7v.1"],
+    warn: ["M12 2.5 23 21.5H1Z", "M12 9.5v5.5M12 18.2v.1"],
+};
+
+// How Hangul input goes in the running game; a press switches Hangul and English.
+// focusable: not with no game running, where focus goes on to the rows under it.
+export function StatusCard({ content, hangulMode, onSwitch, focusable = true }: { content: CardContent; hangulMode: boolean; onSwitch: () => void; focusable?: boolean }) {
+    const { tone, title, notes, letter, switches } = content;
+    const { background, edge, faint } = CARD_TONES[tone];
+    const press = () => { if (switches) onSwitch(); };
+    const box = {
+        className: "hangul-ime-card",
+        style: {
+            display: "flex", alignItems: "center", gap: "12px", boxSizing: "border-box",
+            minHeight: "64px", padding: "8px 12px 8px 10px", margin: "8px 0 4px", borderRadius: "8px",
+            background, "--hangul-ime-card-edge": edge, "--hangul-ime-card-edge-faint": faint,
+        },
+    };
+    return h(focusable ? Focusable : "div", !focusable ? box : {
+        ...box,
+        role: "button",
+        "aria-disabled": !switches,
+        noFocusRing: true,
+        // Focusable even where a press does nothing: without anything to do on a press
+        // Steam takes it for a mere box, and focus on it would be lost as that changed.
+        focusable: true,
+        onOKActionDescription: switches ? "한/영 전환" : undefined,
+        onActivate: press,
+        onClick: press,
+    },
+        h("style", null, CARD_STYLE),
+        h("div", {
+            style: {
+                display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+                width: "38px", height: "38px", borderRadius: "6px", fontSize: "22px", fontWeight: "bold",
+                ...(!letter ? { color: edge }
+                    : switches ? { color: "#ffffff", background: "#1a9fff" }
+                    : { color: "rgba(255, 255, 255, 0.4)", background: "rgba(255, 255, 255, 0.08)" }),
+            },
+        }, letter ? (hangulMode ? "가" : "A")
+            : h("svg", { width: 24, height: 24, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+                ...CARD_SIGNS[tone === "warn" ? "warn" : "idle"].map((d) => h("path", { key: d, d })))),
+        h("div", { style: { flex: 1, minWidth: 0 } },
+            h("div", { style: { fontSize: "15px", lineHeight: "22px", fontWeight: "bold", color: tone === "warn" ? STATUS_WARN_COLOR : "#ffffff" } }, title),
+            // By words: a line too long for the card does not break inside one.
+            ...notes.map((note) => h("div", { key: note, style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#b8bcbf", wordBreak: "keep-all" } }, note))));
 }
 
 export function gameName(appId: AppId): string {
@@ -133,15 +189,25 @@ export function gameName(appId: AppId): string {
     return overview?.display_name || `앱 ID ${appId}`;
 }
 
+// When the game was last played, as Steam has it (seconds); 0 where it does not say.
+export function gameLastPlayed(appId: AppId): number {
+    try {
+        return Number(window.appStore?.GetAppOverviewByAppID?.(Number(appId))?.rt_last_time_played) || 0;
+    }
+    catch {
+        return 0;
+    }
+}
+
 export function processStatus(process: GameProcess, state: State): string {
-    if (!state?.games?.[process.app_id]) return "토글 꺼짐";
+    if (!state?.games?.[process.app_id]) return "등록 안 됨";
     // The input server is off: a game started now has to start again once it is on.
     if (state?.paused) return "일시 중지";
     if (state?.restart_games?.[process.app_id]) return "재시작 필요";
     return process.has_xim_option ? "적용됨" : "재시작 필요";
 }
 
-// Every row's value sits centred in one column on the right.
+// Every row's value sits at the row's right end, where Steam's own rows have theirs.
 export const VALUE_COLUMN = {
     childrenLayout: "inline",
     childrenContainerWidth: "min",
@@ -151,35 +217,46 @@ export const VALUE_COLUMN = {
 export function columnValue(value: unknown) {
     return h("div", {
         style: {
-            width: "80px",
             display: "flex",
-            justifyContent: "center",
+            justifyContent: "flex-end",
             alignItems: "center",
             whiteSpace: "nowrap",
         },
     }, value);
 }
 
+// Grey lines of small text, one under another.
+function noteLines(...lines: string[]) {
+    return h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } },
+        ...lines.map((line) => h("div", { key: line }, line)));
+}
+
 // A toggle's name with its grey note lines under it, all in the toggle's own row.
 export function labelWithNote(title: string, ...lines: string[]) {
     return h("div", { style: { whiteSpace: "nowrap" } },
         h("div", null, title),
-        h("div", { style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a", marginTop: "2px" } },
+        h("div", { style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a", marginTop: NOTE_MARGIN_TOP } },
             ...lines.map((line) => h("div", { key: line }, line))));
 }
 
 // Grey note lines closing a section, with the section's dividing line under them.
 export function ClosingNote(...lines: string[]) {
-    return h(PanelSectionRow, null,
-        h(Field, {
-            label: h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } },
-                ...lines.map((line) => h("div", { key: line }, line))),
-        }));
+    return h(PanelSectionRow, null, h(Field, { label: noteLines(...lines) }));
 }
 
+// No line under it: the advanced tab's lines are beside its headings (GroupHeading).
 export function InfoRow({ label, value }: { label: unknown; value: unknown }) {
     return h(PanelSectionRow, null,
-        h(Field, { label, focusable: true, ...VALUE_COLUMN }, columnValue(value)));
+        h(Field, { label, focusable: true, bottomSeparator: "none", ...VALUE_COLUMN }, columnValue(value)));
+}
+
+// A group's name within a tab, with the line that parts it from the group above
+// going on beside it. The rows before and after it have 10px of their own.
+export function GroupHeading({ title }: { title: string }) {
+    return h(PanelSectionRow, null,
+        h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "7px 0 1px", whiteSpace: "nowrap", fontSize: "12px", fontWeight: "bold", lineHeight: "15px", color: "#8b929a" } },
+            title,
+            h("div", { style: { flex: 1, height: "1px", background: "rgba(255, 255, 255, 0.1)" } })));
 }
 
 export function StatusLight({ label, on, color }: { label: string; on?: boolean; color?: string }) {
@@ -195,27 +272,45 @@ export function StatusLight({ label, on, color }: { label: string; on?: boolean;
         label);
 }
 
-export function LocaleOptionSection() {
-    const app = Router.MainRunningApp;
-    const appId = app?.appid;
+// A game as Steam's launch option calls take it: its id, and its type, which tells
+// a non-Steam game's options from a Steam game's.
+export function steamAppOf(appId: AppId): SteamApp {
+    let overview = null;
+    try {
+        overview = window.appStore?.GetAppOverviewByAppID?.(Number(appId));
+    }
+    catch {
+        /* taken as a Steam game */
+    }
+    return { appid: Number(appId), app_type: overview?.app_type };
+}
+
+const RESTART_NOTE = "게임을 다시 켜야 적용돼요.";
+
+// 한국어 환경으로 실행, for the game the game tab shows: a launch option of the game's
+// own, apart from the plugin's, so it is there for a game that is not registered too,
+// and for a registered one that does not run.
+// running: the game runs, and reads the option only as it starts again.
+// last: the tab ends with these rows, as it does for a game that is not registered;
+// a registered one's remove button comes after them.
+export function LocaleOptionRows({ appId, running, last }: { appId: string; running: boolean; last: boolean }) {
     // Read from the game's launch options each time, so that it also shows an edit
-    // made by hand. null until read, or when there is no game to read.
+    // made by hand. null until read.
     const [enabled, setEnabled] = useState<boolean | null>(null);
     const [changed, setChanged] = useState(false);
     useEffect(() => {
         let active = true;
         setEnabled(null);
         setChanged(false);
-        if (app) {
-            readLaunchOptions(app.appid, app.app_type === SHORTCUT_APP_TYPE)
-                .then((options) => { if (active) setEnabled(LOCALE_OPTION_SET.test(options)); })
-                .catch(() => {});
-        }
+        const app = steamAppOf(appId);
+        readLaunchOptions(app.appid, app.app_type === SHORTCUT_APP_TYPE)
+            .then((options) => { if (active) setEnabled(LOCALE_OPTION_SET.test(options)); })
+            .catch(() => {});
         return () => { active = false; };
     }, [appId]);
     const onChange = async (next: boolean) => {
         try {
-            await applyLocaleOption(app, next);
+            await applyLocaleOption(steamAppOf(appId), next);
             setEnabled(next);
             setChanged(true);
         }
@@ -223,48 +318,41 @@ export function LocaleOptionSection() {
             /* the launch options stay as they were */
         }
     };
-    return h(PanelSection, { title: "실행 옵션" },
+    const restartNote = running && changed;
+    return h(Fragment, null,
         h(ToggleRow, {
-            label: labelWithNote("한국어 환경으로 실행", LOCALE_OPTION, "글자가 깨지면 켜주세요. 현재 게임에만 적용돼요."),
+            key: "locale",
+            label: labelWithNote("한국어 환경으로 실행", LOCALE_OPTION, "글자가 깨지면 켜주세요. 이 게임에만 적용돼요."),
             value: enabled === true,
             disabled: enabled === null,
             onChange,
-            separator: !changed,
+            // No line where the tab ends, or where the note under it draws its own.
+            separator: !last && !restartNote,
         }),
-        changed && ClosingNote("게임을 다시 켜야 적용돼요."));
+        restartNote ? h(Fragment, { key: "restart" }, last ? noteRow(RESTART_NOTE) : ClosingNote(RESTART_NOTE)) : null);
 }
 
-export function GameRow({ appId, running, onRemove }: { appId: string; running: boolean; onRemove: (appId: string) => void }) {
-    return h(PanelSectionRow, null,
-        h(Field, { label: gameName(appId), focusable: running, ...VALUE_COLUMN },
-            columnValue(running
-                ? "실행 중"
-                : h(DialogButton, {
-                    onClick: () => onRemove(appId),
-                    style: { minWidth: "64px", width: "auto", height: "32px", padding: "0 12px" },
-                }, "제거"))));
+// The game whose settings the game tab shows (gameToShow in pure.ts): the running
+// one, or one chosen in the tab's picker or just added. The choice is kept here, as
+// the panel is taken down while a dialog is over it, and forgotten as the panel is
+// opened anew: the running game shows then, and with none running, none.
+export let chosenGame: string | null = null;
+// What could not be done, as last told: kept the same way, for the same time.
+export let panelMessage = "";
+// The panel that is drawn now. A change begun before a dialog (a game added,
+// removed once confirmed) ends after the panel was built anew: its answer and its
+// message go to the new one.
+let livePanel: { state: (next: State) => void; message: (text: string) => void } | null = null;
+
+// The games to choose from, as the picker lists them: the registered ones and the
+// one that runs, that one first, then the one played last (gamesByRecent in pure.ts).
+export function shownGameChoices(registered: string[], runningAppId: string | null): Choice[] {
+    const ids = runningAppId === null || registered.includes(runningAppId) ? registered : [...registered, runningAppId];
+    const games = ids.map((appId) => ({ appId, name: gameName(appId), playedAt: gameLastPlayed(appId) }));
+    return gamesByRecent(games, runningAppId)
+        .map((game) => ({ data: game.appId, label: game.name, about: game.appId === runningAppId ? ["실행 중"] : [] }));
 }
 
-export function GameSection({ state, runningAppId, onRemove, onAdd }: { state: State; runningAppId: string | null; onRemove: (appId: string) => void; onAdd: () => void }) {
-    const enabledApps = registeredGames(state);
-    const runningApps = new Set((state?.processes ?? []).map((process) => process.app_id));
-    if (runningAppId) runningApps.add(runningAppId);
-    return h("div", { style: SECTION_PULLED_UP },
-        h(PanelSection, { title: `등록된 게임 (${enabledApps.length})` },
-            // With no game running, as the toggle above is for the running one.
-            !runningAppId && h(PanelSectionRow, { key: "add" },
-                h(ButtonItem, { layout: "below", disabled: !state, onClick: onAdd }, "게임 추가")),
-            enabledApps.length === 0
-                ? ClosingNote("등록된 게임이 없어요.")
-                : enabledApps.map((appId) => h(GameRow, {
-                    key: appId,
-                    appId,
-                    running: runningApps.has(appId),
-                    onRemove,
-                }))));
-}
-
-// The ways of sending text, as the picker lists them, each with what it does.
 export const SEND_METHOD_CHOICES = [
     { data: "ime", label: "기본 (IME)", about: ["조합 중인 글자를 게임 입력창에 보여 줘요.", "Windows와 같은 방식이에요."] },
     {
@@ -314,6 +402,20 @@ export const MODAL_RETURN_MS = 60000;
 
 export function noteModalClosed() {
     modalClosedAt = Date.now();
+    dialogReturnDue = true;
+}
+
+// The panel is built anew once a dialog over it has closed, within tens of ms: the
+// first one built, this soon after, was not opened by hand. Any after it was, however
+// soon: out to Decky's plugin list and back takes less than this.
+export const DIALOG_REBUILD_MS = 2000;
+let dialogReturnDue = false;
+
+// Whether the panel being built is that first one; asked once for each panel built.
+export function takeDialogReturn(now: number) {
+    const due = dialogReturnDue;
+    dialogReturnDue = false;
+    return due && now - modalClosedAt < DIALOG_REBUILD_MS;
 }
 
 export function modalEchoed(now: number) {
@@ -450,13 +552,15 @@ export function ChoicePicker({ closeModal, title, choices, selected, onPick }: {
         close();
         if (choice !== selected) onPick(choice);
     };
+    // None in use yet (a game to choose): focus on the first.
+    const focused = choices.some((choice) => choice.data === selected) ? selected : choices[0]?.data;
     return h(ModalRoot, { className: PICKER_CLASS, closeModal: close, onCancel: close },
         h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "8px" } }, title),
         h(Focusable, { "flow-children": "column", style: { display: "flex", flexDirection: "column", gap: "4px" } },
             ...choices.map((choice) => h(DialogButton, {
                 key: choice.data,
                 style: { padding: "8px 12px", minWidth: 0, width: "100%", textAlign: "left" },
-                autoFocus: choice.data === selected,
+                autoFocus: choice.data === focused,
                 onClick: () => pick(choice.data),
             },
                 // The mark has a place of its own on every choice, so the names line up.
@@ -509,10 +613,18 @@ export function sendMethod(game: GameSettings | null | undefined): string {
     return game?.direct ? "direct" : "ime";
 }
 
+// Note lines in a row of their own, with no dividing line under it.
 export function noteRow(...lines: string[]) {
-    return h(PanelSectionRow, null,
-        h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } },
-            ...lines.map((line) => h("div", { key: line }, line))));
+    return h(PanelSectionRow, null, h(Field, { label: noteLines(...lines), bottomSeparator: "none" }));
+}
+
+// What went wrong, as a note in its own colour; lines too long for the panel wrap.
+export function alertRow(color: string | undefined, ...lines: string[]) {
+    return h(PanelSectionRow, null, h(Field, {
+        label: h("div", { style: { fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color } },
+            ...lines.map((line) => h("div", { key: line }, line))),
+        bottomSeparator: "none",
+    }));
 }
 
 // A setting in milliseconds, with - and + buttons on each side of its value.
@@ -533,32 +645,39 @@ export function MillisecondsStepper({ title, value, min, max, step, inUse, onCha
                 bottomSeparator: "none",
             })),
         h(PanelSectionRow, { key: "stepper" },
-            h(Focusable, {
-                "flow-children": "row",
-                style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" },
-            },
-                button("-", value! - step),
-                h("div", {
-                    style: { width: "64px", textAlign: "center", fontSize: "16px", color: inUse ? undefined : "#8b929a" },
-                }, known ? `${value} ms` : "..."),
-                button("+", value! + step))),
+            h(Field, { childrenLayout: "below", childrenContainerWidth: "max", bottomSeparator: "none" },
+                h(Focusable, {
+                    "flow-children": "row",
+                    style: { width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" },
+                },
+                    button("-", value! - step),
+                    h("div", {
+                        style: { width: "64px", textAlign: "center", fontSize: "16px", color: inUse ? undefined : "#8b929a" },
+                    }, known ? `${value} ms` : "..."),
+                    button("+", value! + step)))),
     ];
 }
 
 // A toggle with its name and note lines, in its own row.
-export function ToggleRow({ label, value, disabled, onChange, separator }: { label: unknown; value: boolean; disabled?: boolean; onChange: Handler<boolean>; separator?: boolean }) {
-    return h(PanelSectionRow, null,
-        h(Field, { label, bottomSeparator: separator ? "standard" : "none", ...VALUE_COLUMN },
-            columnValue(h("div", { style: { position: "relative", left: "3px" } },
-                h(Toggle, { value, disabled, onChange })))));
+// top: the first row of its tab to take focus, under some that take none (TopRow).
+export function ToggleRow({ label, value, disabled, onChange, separator, top }: { label: unknown; value: boolean; disabled?: boolean; onChange: Handler<boolean>; separator?: boolean; top?: boolean }) {
+    const row = h(Field, { label, bottomSeparator: separator ? "standard" : "none", ...VALUE_COLUMN },
+        columnValue(h(Toggle, { value, disabled, onChange })));
+    return h(PanelSectionRow, null, top ? TopRow(row) : row);
 }
 
 // A setting chosen from a list in a picker, with what the choice in use does under
 // it. A picker over the Quick Access menu hides it, and the panel is taken down and
 // built anew once it shows again; Steam then puts focus further down. The new
 // button takes it back once the menu shows.
-export function PickerRow({ title, choices, selected, disabled, onPick }: { title: string; choices: Choice[]; selected: string; disabled: boolean; onPick: Handler<string> }) {
-    const chosen = choices.find((choice) => choice.data === selected) ?? choices[0];
+// note: what stands under it in place of the choice's own lines; none for [].
+// placeholder: what the button says while `selected` is none of the choices; the
+// picker then marks none. Without it, the first choice stands for an unknown one.
+export function PickerRow({ title, choices, selected, disabled, note, placeholder, onPick }: { title: string; choices: Choice[]; selected: string; disabled: boolean; note?: string[]; placeholder?: string; onPick: Handler<string> }) {
+    const found = choices.find((choice) => choice.data === selected);
+    const none = !found && placeholder !== undefined;
+    const chosen = found ?? choices[0];
+    const lines = note ?? chosen.about;
     const pickerButton = useRef(null);
     useEffect(() => {
         if (!pickerJustClosed() || pickerOpenedFor !== title) return undefined;
@@ -575,27 +694,26 @@ export function PickerRow({ title, choices, selected, disabled, onPick }: { titl
         showModal(h(ChoicePicker, {
             title,
             choices,
-            selected: chosen.data,
+            selected: none ? "" : chosen.data,
             onPick: (choice: string) => onPick(choice),
         }));
     };
-    return h(Fragment, null,
-        h(PanelSectionRow, { key: "picker" },
-            h(Field, {
-                label: title,
-                childrenLayout: "below",
-                childrenContainerWidth: "max",
-                bottomSeparator: "none",
+    return h(PanelSectionRow, null,
+        h(Field, {
+            label: title,
+            childrenLayout: "below",
+            childrenContainerWidth: "max",
+            bottomSeparator: "none",
+            // What the chosen one does, and when it suits.
+            description: lines.length ? noteLines(...lines) : undefined,
+        },
+            h("div", { ref: pickerButton, style: { width: "100%" } }, h(DialogButton, {
+                style: PICKER_BUTTON,
+                disabled,
+                onClick: openPicker,
             },
-                h("div", { ref: pickerButton, style: { width: "100%" } }, h(DialogButton, {
-                    style: PICKER_BUTTON,
-                    disabled,
-                    onClick: openPicker,
-                },
-                    h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, chosen.label),
-                    h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false })))))),
-        // What the chosen one does, and when it suits.
-        h(Fragment, { key: `about-${chosen.data}` }, noteRow(...chosen.about)));
+                h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, none ? placeholder : chosen.label),
+                h("span", { style: { flexShrink: 0, opacity: 0.7 } }, h(Chevron, { up: false }))))));
 }
 
 // How the focused game gets the composition. Typing it as text and pasting are
@@ -718,31 +836,41 @@ export function chosenToggleKeys(state: State): string[] {
     return state?.toggle_keys ?? ALL_TOGGLE_KEYS;
 }
 
-// The hint beside the 가/A button: the keys that switch, as chosen.
-export function toggleKeyHint(state: State): string[] {
+// The card's hint: the keys that switch, as chosen.
+export function toggleKeyHint(state: State): string {
     const chosen = chosenToggleKeys(state);
     const names = TOGGLE_KEY_LABELS.filter(([name]) => chosen.includes(name)).map(([, , short]) => short);
-    return names.length ? ["전환 키", names.join(", ")] : ["가/A 버튼으로 전환해요."];
+    return names.length ? names.join(", ") : "이 카드를 눌러 전환해요.";
 }
 
-export function ToggleKeySection({ state, onToggleKeyChange }: { state: State; onToggleKeyChange: (name: string, enabled: boolean) => void }) {
+export function ToggleKeyRows({ state, onToggleKeyChange }: { state: State; onToggleKeyChange: (name: string, enabled: boolean) => void }) {
     const chosen = chosenToggleKeys(state);
-    return h("div", { style: SECTION_PULLED_UP }, h(PanelSection, { title: "한/영 전환 키" },
+    return h(Fragment, null,
+        h(GroupHeading, { key: "heading", title: "물리 키보드 한/영 전환 키" }),
         ...TOGGLE_KEY_LABELS.map(([name, label]) => h(ToggleRow, {
             key: name,
             label: h("span", { style: { whiteSpace: "nowrap" } }, label),
             value: chosen.includes(name),
             onChange: (enabled: boolean) => onToggleKeyChange(name, enabled),
         })),
-        ClosingNote("꺼 둔 키는 게임에 그대로 들어가요.", "모두 끄면 가/A 버튼이나 지구본 키로 바꿔요.",
-            "Steam 가상 키보드는 한국어·영어 자판을", "함께 두면 지구본 키가 한/영 전환 키가 돼요.")));
+        h(PanelSectionRow, { key: "note" },
+            h(Field, {
+                label: noteLines("꺼 둔 키는 게임에 그대로 들어가요.", "모두 끄면 게임 탭의 카드나 지구본 키로 바꿔요."),
+                bottomSeparator: "none",
+            })));
 }
 
-// How the Steam keyboard's Hangul last came in: grey before any, green the usual
-// way, yellow the fallback, where Steam's own composing is read back.
-export function SteamKeyboardLight({ path }: { path: string }) {
-    if (path === "readback") return h(StatusLight, { label: "Steam 가상 키보드 (예비)", color: STATUS_WARN_COLOR });
+// How the Steam keyboard works: grey before any Hangul came in, green the usual way,
+// yellow with a fallback in use: Steam's own composing read back, or the globe key's
+// layout followed as it shows. A line under the lights then says which.
+export function SteamKeyboardLight({ path, globe }: { path: string | undefined; globe: boolean }) {
+    if (path === "readback" || globe) return h(StatusLight, { label: "Steam 가상 키보드 (예비)", color: STATUS_WARN_COLOR });
     return h(StatusLight, { label: "Steam 가상 키보드", color: path === "letters" ? STATUS_ON_COLOR : STATUS_IDLE_COLOR });
+}
+
+export function fallbackNote(path: string | undefined, globe: boolean): string | null {
+    if (path === "readback") return globe ? "한글 입력과 지구본 키가 예비 방식이에요." : "한글 입력이 예비 방식이에요.";
+    return globe ? "지구본 키가 예비 방식이에요." : null;
 }
 
 // An arrow for a button that folds rows away: up while they show.
@@ -752,56 +880,79 @@ export function Chevron({ up }: { up: boolean }) {
             strokeWidth: 2.5, strokeLinecap: "round", strokeLinejoin: "round" }));
 }
 
-export function AdvancedSections({ state, onPausedChange, onToggleKeyChange }: { state: State; onPausedChange: Handler<boolean>; onToggleKeyChange: (name: string, enabled: boolean) => void }) {
-    const [open, setOpen] = useState(readAdvancedOpen);
+// The plus is cut out of the disc, so that it shows the button's own colour.
+const ADD_ICON_PATH = "M12 1.2a10.8 10.8 0 1 0 0 21.6a10.8 10.8 0 1 0 0-21.6ZM10.8 7.2a1.2 1.2 0 0 1 2.4 0v3.6h3.6a1.2 1.2 0 0 1 0 2.4h-3.6v3.6a1.2 1.2 0 0 1-2.4 0v-3.6H7.2a1.2 1.2 0 0 1 0-2.4h3.6Z";
+
+// The name of a button that registers a game, with a plus before it: both are
+// centred together, in the text's colour. The button that takes one out has none.
+export function AddLabel({ name }: { name: string }) {
+    return iconLabel(name, { fill: "currentColor" }, h("path", { d: ADD_ICON_PATH, fillRule: "evenodd" }));
+}
+
+// The name of the button that puts the launch option back, with an arrow turning back.
+export function RestoreLabel() {
+    return iconLabel("실행 옵션 복구",
+        { fill: "none", stroke: "currentColor", strokeWidth: 2.6, strokeLinecap: "round", strokeLinejoin: "round" },
+        h("path", { d: "M3.6 3.4V9.4H9.6M3.9 9.2A8.7 8.7 0 1 1 3.4 13.6" }));
+}
+
+function iconLabel(name: string, look: Record<string, unknown>, shape: unknown) {
+    return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" } },
+        h("svg", { viewBox: "0 0 24 24", width: 15, height: 15, ...look, style: { display: "block", flexShrink: 0 } }, shape),
+        name);
+}
+
+// A chat bubble with "한" cut out of it, as one path so that no font is needed
+// (the hole is the outline of Noto Sans CJK KR Bold). On the 24 grid the bubble
+// is 21 wide with 1.5 free above it, and its tail goes down to the bottom edge.
+const PLUGIN_ICON_PATH = "M6.86 1.5H17.14A5.36 5.36 0 0 1 22.5 6.86V14.24A5.36 5.36 0 0 1 17.14 19.6H11.63L6.67 23.79A0.9 0.9 0 0 1 5.21 22.95L5.81 19.5A5.36 5.36 0 0 1 1.5 14.24V6.86A5.36 5.36 0 0 1 6.86 1.5ZM9.88 7.5C8.03 7.5 6.71 8.51 6.71 9.97C6.71 11.45 8.03 12.45 9.88 12.45C11.72 12.45 13.04 11.45 13.04 9.97C13.04 8.51 11.72 7.5 9.88 7.5ZM9.88 8.9C10.7 8.9 11.27 9.28 11.27 9.97C11.27 10.68 10.7 11.05 9.88 11.05C9.06 11.05 8.49 10.68 8.49 9.97C8.49 9.28 9.06 8.9 9.88 8.9ZM14.36 4.25L14.36 13.86L16.21 13.86L16.21 9.7L17.92 9.7L17.92 8.17L16.21 8.17L16.21 4.25ZM8.96 4.22L8.96 5.6L6.09 5.6L6.09 7.05L13.66 7.05L13.66 5.6L10.79 5.6L10.79 4.22ZM7.92 13.14L7.92 16.9L16.67 16.9L16.67 15.41L9.78 15.41L9.78 13.14Z";
+
+// Decky's plugin list draws this beside the name, 1em tall in the text's colour.
+// The span is a flex box so that the icon has no line box around it: the list
+// centres it on the name's line.
+export function PluginListIcon() {
+    return h("span", { style: { display: "flex" } },
+        h("svg", { viewBox: "0 0 24 24", width: "1em", height: "1em", fill: "currentColor", style: { display: "block" } },
+            h("path", { d: PLUGIN_ICON_PATH, fillRule: "evenodd" })));
+}
+
+// One section without a title, as the other tabs have, its groups under small
+// headings; the first needs none, as its rows say what they are.
+export function AdvancedRows({ state, globe, onPausedChange }: { state: State; globe: boolean; onPausedChange: Handler<boolean> }) {
+    const fallback = fallbackNote(state?.steam_keyboard_path, globe);
     const processes = state?.processes ?? [];
     // Pausing stops the input servers, which a connected game cannot survive: it
     // can crash, or hang as it quits. Only with no such game running.
     const gameConnected = processes.some((process) => process.has_xim_option);
     // A game that ran through the pause lost the input server and has to start again.
     const resumedInGame = Object.values(state?.restart_games ?? {}).includes("resumed");
-    const onToggle = () => {
-        saveAdvancedOpen(!open);
-        setOpen(!open);
-    };
-    const toggle = h("div", { key: "toggle", style: { marginTop: "-24px" } },
-        h(PanelSection, null,
-            h(PanelSectionRow, null,
-                h(ButtonItem, { layout: "below", bottomSeparator: open ? "none" : "standard", onClick: onToggle },
-                    h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" } },
-                        "고급", h(Chevron, { up: open }))))));
-    if (!open) return toggle;
-    return [
-        toggle,
-        h("div", { key: "status", style: SECTION_UNDER_BUTTON }, h(PanelSection, { title: "상태" },
-            h(PanelSectionRow, null,
-                h("div", { style: { display: "flex", gap: "20px", fontSize: "14px" } },
-                    h(StatusLight, { label: "입력 서버", on: Boolean(state?.xim_running) }),
-                    h(SteamKeyboardLight, { path: state?.steam_keyboard_path }))),
-            h(PanelSectionRow, null,
-                h(Field, {
-                    label: labelWithNote("일시 중지", "입력 서버와 포커스 감지를 꺼요.",
-                        resumedInGame ? "해제했으니 게임을 다시 실행해 주세요." : "게임을 끈 상태에서만 켤 수 있어요."),
-                    ...VALUE_COLUMN,
-                },
-                    columnValue(h("div", { style: { position: "relative", left: "3px" } },
-                        h(Toggle, {
-                            value: Boolean(state?.paused),
-                            disabled: !state?.paused && gameConnected,
-                            onChange: onPausedChange,
-                        }))))))),
-        h("div", { key: "localeOption", style: SECTION_PULLED_UP }, h(LocaleOptionSection)),
-        h(ToggleKeySection, { key: "toggleKeys", state, onToggleKeyChange }),
-        h("div", { key: "processes", style: SECTION_PULLED_UP }, h(PanelSection, { title: `현재 프로세스 (${processes.length})` },
-            processes.length === 0
-                ? h(PanelSectionRow, null,
-                    h(Field, { label: h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: "#8b929a" } }, "실행 중인 게임 프로세스가 없어요.") }))
-                : processes.map((process) => h(InfoRow, {
-                    key: process.pid,
-                    label: process.name,
-                    value: processStatus(process, state),
-                })))),
-    ];
+    return h(PanelSection, null,
+        h(PanelSectionRow, { key: "status" },
+            h(Field, {
+                label: h("div", null,
+                    h("div", { style: { display: "flex", gap: "20px", fontSize: "14px", color: "#969696", whiteSpace: "nowrap" } },
+                        h(StatusLight, { label: "입력 서버", on: Boolean(state?.xim_running) }),
+                        h(SteamKeyboardLight, { path: state?.steam_keyboard_path, globe })),
+                    fallback && h("div", { style: { marginTop: NOTE_MARGIN_TOP } }, noteLines(fallback))),
+                bottomSeparator: "none",
+            })),
+        h(ToggleRow, {
+            key: "pause",
+            label: labelWithNote("일시 중지", "입력 서버와 포커스 감지를 꺼요.",
+                resumedInGame ? "해제했으니 게임을 다시 실행해 주세요." : "게임을 끈 상태에서만 켤 수 있어요."),
+            value: Boolean(state?.paused),
+            disabled: !state?.paused && gameConnected,
+            onChange: onPausedChange,
+            top: true,
+        }),
+        h(GroupHeading, { key: "processes", title: `현재 프로세스 (${processes.length})` }),
+        processes.length === 0
+            ? h(PanelSectionRow, { key: "none" }, h(Field, { label: noteLines("실행 중인 게임 프로세스가 없어요."), bottomSeparator: "none" }))
+            : processes.map((process) => h(InfoRow, {
+                key: process.pid,
+                label: process.name,
+                value: processStatus(process, state),
+            })));
 }
 
 // The scrolling box around the panel: the Quick Access tab's, shared with Decky.
@@ -814,20 +965,20 @@ export function findScroller(element: Element | null): HTMLElement | null {
     return null;
 }
 
-// Focus on the 이 게임에서 사용 row shows the top of the panel, with the game's name
-// and status above it. The row scrolls by itself: Steam's own scroll to a focused
-// row would cut a smooth scroll of ours short, or jump past it.
-export let useRowElement: HTMLElement | null = null;
-// Rows at the top of the panel: with focus on one of them, the panel shows its top.
+// Rows at the top of the panel, the tabs, the card and the button under it, and a tab's
+// first toggle under a heading or the lights, which take no focus: with focus on one of
+// them, the panel shows its top, with what is above the row. The row scrolls
+// by itself: Steam's own scroll to a focused row would cut a smooth scroll of ours
+// short, or jump past it.
 export const TOP_ROW_ATTR = "data-hangul-ime-top";
 
 export function TopRow(child: unknown) {
-    return h("div", { [TOP_ROW_ATTR]: "", ref: (element: HTMLElement | null) => { useRowElement = element; } },
+    return h("div", { [TOP_ROW_ATTR]: "" },
         h(Focusable, {
             "flow-children": "column",
             scrollIntoViewWhenChildFocused: "force",
             fnScrollIntoViewHandler: () => {
-                findScroller(useRowElement)?.scrollTo({ top: 0, behavior: "smooth" });
+                findScroller(panelTop)?.scrollTo({ top: 0, behavior: "smooth" });
                 return true;
             },
         }, child));
@@ -860,26 +1011,67 @@ export function dropEchoedBack(event: Event) {
 }
 
 export function App() {
+    // The game chosen in the game tab. Opened anew, not built anew after a dialog:
+    // what was chosen and told in the last opening is forgotten, before either is read.
+    const [chosen, setChosen] = useState<string | null>(() => {
+        if (!takeDialogReturn(Date.now())) {
+            chosenGame = null;
+            panelMessage = "";
+        }
+        return chosenGame;
+    });
+    const chooseGame = (next: string) => {
+        chosenGame = next;
+        setChosen(next);
+    };
     const [state, setStateHere] = useState<State>(() => lastPanelState);
+    const [message, setMessageHere] = useState(() => panelMessage);
+    // Also to the panel drawn now, where this one was taken down by a dialog since.
     const setState = (next: State) => {
         setLastPanelState(next);
         setStateHere(next);
+        if (livePanel && livePanel.state !== setStateHere) livePanel.state(next);
     };
-    const [message, setMessage] = useState("");
+    const setMessage = (text: string) => {
+        panelMessage = text;
+        setMessageHere(text);
+        if (livePanel && livePanel.message !== setMessageHere) livePanel.message(text);
+    };
+    useEffect(() => {
+        const here = { state: setStateHere, message: setMessageHere };
+        livePanel = here;
+        return () => { if (livePanel === here) livePanel = null; };
+    }, []);
     const [opacityDraft, setOpacityDraft] = useState<number | null>(null);
     const app = Router.MainRunningApp;
     const appId = app?.appid ? String(app.appid) : null;
-    const game = appId ? state?.games?.[appId] : null;
+    // The game the game tab shows: the running one, until another is chosen there;
+    // with none running, none until one is chosen. Its settings can be changed while
+    // it does not run; the card at the top tells of the running one all the same.
+    // A game streamed in Remote Play runs on the host PC, under the same id as the
+    // one registered here: none runs here then, and that one is listed as any other.
+    const remotePlay = state?.remote_play != null;
+    const runningHere = remotePlay ? null : appId;
+    const registered = registeredGames(state);
+    const shownId = gameToShow(runningHere, registered, chosen);
+    const shownRunning = shownId !== null && shownId === runningHere;
+    const game = shownId ? state?.games?.[shownId] : null;
     const isEnabled = Boolean(game);
     // Running without the launch option, which the game reads only as it starts:
     // added while it ran, it needs a restart; otherwise the option was lost.
+    const runningGame = (appId ? state?.games?.[appId] : null) ?? null;
     const restartReason = appId ? state?.restart_games?.[appId] : undefined;
-    const needsRestart = Boolean(restartReason);
-    const unlinked = isEnabled && !needsRestart && state?.unlinked_game != null && String(state.unlinked_game) === String(appId);
+    const unlinked = runningGame !== null && !restartReason && state?.unlinked_game != null && String(state.unlinked_game) === String(appId);
     // Running long enough with no Wine program: not a Proton game, which the input
     // server cannot reach.
-    const withoutWine = isEnabled && !needsRestart && !unlinked && Boolean(state) && appId !== null
-        && runsWithoutWine(state!.processes ?? [], appId, gameStartedAt.get(appId) ?? loadedAt, Date.now());
+    const withoutWine = runningGame !== null && !restartReason && !unlinked && Boolean(state)
+        && runsWithoutWine(state!.processes ?? [], appId!, gameStartedAt.get(appId!) ?? loadedAt, Date.now());
+    const [tab, setTab] = useTab(() => panelTop);
+    const pinnedTabs = usePinnedTabs(tab);
+    // A registered game that does not run, and lacks the launch option in this account.
+    const followedId = isEnabled && !shownRunning ? shownId : null;
+    const [lackingId, setLackingId] = useState<string | null>(null);
+    const lacking = followedId !== null && lackingId === followedId;
 
     useEffect(() => {
         let active = true;
@@ -890,6 +1082,10 @@ export function App() {
         const timer = setInterval(refresh, 2000);
         return () => { active = false; clearInterval(timer); };
     }, []);
+    useEffect(() => {
+        if (followedId === null) return undefined;
+        return followLaunchOption(steamAppOf(followedId), (lacks) => setLackingId(lacks ? followedId : null));
+    }, [followedId]);
 
     // Note when the panel is built or shows again, and drop B echoed to it then.
     useEffect(() => {
@@ -922,9 +1118,10 @@ export function App() {
     }, []);
 
     const onEnglishOnCloseChange = async (enabled: boolean) => {
-        setEnglishOnClose(enabled);
+        // The keyboard's own copy is the running game's.
+        if (shownRunning) setEnglishOnClose(enabled);
         try {
-            setState(await setGameSetting(appId!, "english_on_close", enabled));
+            setState(await setGameSetting(shownId!, "english_on_close", enabled));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -981,7 +1178,6 @@ export function App() {
 
     const hangulMode = Boolean(state?.hangul_mode);
 
-    const remotePlay = state?.remote_play != null;
     const onModeButton = async () => {
         setState({ ...state, hangul_mode: !hangulMode } as PanelState);
         modeChosenWhileClosed();
@@ -999,6 +1195,8 @@ export function App() {
     // Added from the library, not running: the launch option is read as it starts.
     const onAddGame = async (game: GameChoice) => {
         setMessage("");
+        // Shown once it is registered, also by the panel built anew meanwhile.
+        chooseGame(String(game.appid));
         try {
             setState(await enableWithLaunchOption({ appid: game.appid, app_type: game.appType }, game.appid));
         }
@@ -1014,10 +1212,12 @@ export function App() {
     };
 
     const onRemove = async (targetId: string) => {
+        if (modalEchoed(Date.now())) return;
+        // Its settings go with it, and the launch option: asked once more.
+        if (!await confirmRemove(gameName(targetId))) return;
         setMessage("");
         try {
-            const overview = window.appStore?.GetAppOverviewByAppID?.(Number(targetId));
-            await applyLaunchOptions({ appid: Number(targetId), app_type: overview?.app_type }, false);
+            await applyLaunchOptions(steamAppOf(targetId), false);
         }
         catch (error) {
             setMessage(`실행 옵션을 빼지 못했어요. 게임 속성에서 XMODIFIERS=@im=hangulbridge를 직접 지워 주세요: ${error?.message ?? error}`);
@@ -1026,7 +1226,7 @@ export function App() {
             setState(await removeGame(targetId));
         }
         catch (error) {
-            setMessage(`제거하지 못했어요: ${error?.message ?? error}`);
+            setMessage(`등록을 해제하지 못했어요: ${error?.message ?? error}`);
         }
     };
 
@@ -1050,7 +1250,7 @@ export function App() {
 
     const onWakeWaitChange = async (milliseconds: number) => {
         try {
-            setState(await setWakeWait(appId!, milliseconds));
+            setState(await setWakeWait(shownId!, milliseconds));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -1069,7 +1269,7 @@ export function App() {
     const onMethodChange = async (method: string) => {
         setMessage("");
         try {
-            setState(await setSendMethod(appId!, method));
+            setState(await setSendMethod(shownId!, method));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -1079,7 +1279,7 @@ export function App() {
     const onPasteModeChange = async (mode: string) => {
         setMessage("");
         try {
-            setState(await setPasteMode(appId!, mode));
+            setState(await setPasteMode(shownId!, mode));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
@@ -1089,100 +1289,96 @@ export function App() {
     const onOptionToggle = (option: string) => async (enabled: boolean) => {
         setMessage("");
         try {
-            setState(await setGameInput(appId!, option, enabled));
+            setState(await setGameInput(shownId!, option, enabled));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
         }
     };
 
-    const onRestoreLaunchOption = async () => {
+    const onRestoreLaunchOption = (target: SteamApp) => async () => {
         setMessage("");
         try {
-            await applyLaunchOptions(app, true);
-            setState(await noteLaunchOptionAdded(appId!));
+            await applyLaunchOptions(target, true);
+            setState(await noteLaunchOptionAdded(String(target.appid)));
         }
         catch (error) {
             setMessage(`복구하지 못했어요: ${error?.message ?? error}`);
         }
     };
 
-    const onUseToggle = async (enabled: boolean) => {
+    // Registers the running game, for both the Steam keyboard and a physical one.
+    const onUse = async () => {
         if (modalEchoed(Date.now())) return;
         setMessage("");
-        // Turned on for a game with no Wine program: asked once more, as it may not
-        // be a Proton game (or one only starting).
-        if (enabled && !isEnabled && !hasWineProgram(state?.processes ?? [], appId!) && !await confirmWithoutWine()) return;
+        // A game with no Wine program: asked once more, as it may not be a Proton
+        // game (or one only starting).
+        if (!hasWineProgram(state?.processes ?? [], appId!) && !await confirmWithoutWine()) return;
         try {
-            if (enabled && !isEnabled) setState(await enableWithLaunchOption(app, appId!));
-            else {
-                if (enabled !== isEnabled) await applyLaunchOptions(app, enabled);
-                setState(await setGameEnabled(appId!, enabled));
-            }
+            setState(await enableWithLaunchOption(app, appId!));
         }
         catch (error) {
             setMessage(`설정하지 못했어요: ${error?.message ?? error}`);
         }
     };
 
-    return h("div", { ref: (element: HTMLElement | null) => { panelTop = element; } },
-        h(PanelSection, { title: app?.display_name || "한글 입력" },
-            remotePlay ? RemotePlayRows({ hangulMode, onModeButton }) : null,
-            remotePlay ? null : needsRestart
-                ? h(PanelSectionRow, null,
-                    h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: STATUS_WARN_COLOR } },
-                        h("div", null, RESTART_REASONS[restartReason!] ?? RESTART_REASONS.server),
-                        h("div", null, "게임을 다시 실행해 주세요.")))
-                : unlinked
-                ? h(PanelSectionRow, null,
-                    h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: STATUS_WARN_COLOR } },
-                        h("div", null, "실행 옵션이 적용되지 않았어요."),
-                        h("div", null, "복구 후 게임을 다시 실행해 주세요.")))
-                : withoutWine
-                ? h(PanelSectionRow, null,
-                    h("div", { style: { fontSize: "12px", color: STATUS_WARN_COLOR } },
-                        h("div", null, "Proton(Wine) 프로그램을 찾지 못했어요."),
-                        h("div", null, "Proton 게임이 아니면 한글 입력이 제대로 되지 않아요.")))
-                : h(PanelSectionRow, null,
-                    h("div", { style: { whiteSpace: "nowrap", fontSize: "12px", color: "#8b929a" } },
-                        statusText(state, isEnabled, app))),
-            !remotePlay && unlinked && h(PanelSectionRow, null,
-                h("div", { [TOP_ROW_ATTR]: "" },
-                    h(ButtonItem, { layout: "below", onClick: onRestoreLaunchOption }, "실행 옵션 복구"))),
-            message && h(PanelSectionRow, null, h("div", { style: { fontSize: "12px" } }, message)),
-            !remotePlay && h(PanelSectionRow, null, TopRow(
-                h(Field, {
-                    label: h("span", { style: { whiteSpace: "nowrap" } }, "이 게임에서 사용"),
-                    bottomSeparator: isEnabled ? "none" : "standard",
-                    ...VALUE_COLUMN,
-                },
-                    columnValue(h("div", { style: { position: "relative", left: "3px" } },
-                        h(Toggle, {
-                            value: isEnabled,
-                            disabled: !app,
-                            onChange: onUseToggle,
-                        })))))),
-            !remotePlay && isEnabled && h(ToggleRow, {
+    const gameChoices = shownGameChoices(registered, runningHere);
+    // The card at the game tab's top; the tab is dotted, whichever shows, while it warns.
+    const gameRuns = remotePlay || appId !== null;
+    const card = gameRuns
+        ? cardContent(state, { game: runningGame, remotePlay, why: { restart: restartReason, unlinked, withoutWine } })
+        : idleCardContent(state, registered.length);
+    // The buttons for the running game, under its card: not in Remote Play, where the
+    // host composes.
+    const runningButtons = runningHere !== null;
+    // A registered game's settings: the running one's, or another's while it does not run.
+    const settingRows = isEnabled;
+    const gameNote = shownId === null ? ["등록된 게임의 설정을 확인하고 바꿀 수 있어요."]
+        : shownRunning || !isEnabled ? []
+            : lacking ? ["이 계정에서 실행 옵션이 빠져 있어요."]
+            : [remotePlay ? "이 기기에서 실행할 때 쓰는 설정이에요." : "실행 중이 아니에요. 설정은 바꿀 수 있어요."];
+    const pages: Record<string, () => unknown> = {
+        game: () => h(PanelSection, null,
+            h(PanelSectionRow, { key: "card" }, TopRow(
+                h(StatusCard, {
+                    content: card,
+                    hangulMode,
+                    onSwitch: onModeButton,
+                    focusable: gameRuns,
+                }))),
+            runningButtons && unlinked && h(PanelSectionRow, { key: "restore" }, TopRow(
+                h(ButtonItem, { layout: "below", onClick: onRestoreLaunchOption(app) }, h(RestoreLabel, null)))),
+            // Registered, the game's settings follow at once: it is taken out with the
+            // button at the tab's end.
+            runningButtons && state !== null && !runningGame && h(PanelSectionRow, { key: "use" }, TopRow(
+                h(ButtonItem, { layout: "below", disabled: !app, onClick: onUse }, h(AddLabel, { name: "이 게임 등록" })))),
+            gameChoices.length
+                ? h(PickerRow, {
+                    key: "game",
+                    title: "게임",
+                    choices: gameChoices,
+                    selected: shownId ?? "",
+                    // With no game running, none is shown until one is chosen.
+                    placeholder: "설정할 게임 선택",
+                    // Nothing else to choose: the running game's name only.
+                    disabled: shownId !== null && gameChoices.length < 2,
+                    note: gameNote,
+                    onPick: chooseGame,
+                })
+                // With no game running the card says so.
+                : gameRuns && noteRow("등록된 게임이 없어요.", "게임을 실행하면 여기서 등록할 수 있어요."),
+            lacking && h(PanelSectionRow, { key: "restore-shown" },
+                h(ButtonItem, { layout: "below", onClick: onRestoreLaunchOption(steamAppOf(shownId!)) }, h(RestoreLabel, null))),
+            // With no game running: the running one is registered with its own button.
+            !appId && h(PanelSectionRow, { key: "add" },
+                h(ButtonItem, { layout: "below", disabled: !state, onClick: openAddPicker }, h(AddLabel, { name: "게임 추가" }))),
+            settingRows && h(ToggleRow, {
                 label: labelWithNote("키보드 닫으면 영문으로", "조작키가 한글로 바뀌지 않게 해요.", "다시 열면 이전 한/영 상태로 돌아가요."),
                 value: game?.english_on_close ?? true,
                 onChange: onEnglishOnCloseChange,
+                separator: true,
             }),
-            !remotePlay && isEnabled && h(PanelSectionRow, null,
-                h("div", { style: { marginTop: "-8px" } },
-                    h(Field, {
-                        // As tall as the button beside it, so the text sits at the top.
-                        label: h("div", { style: { height: "36px", whiteSpace: "nowrap", fontSize: "12px", lineHeight: NOTE_LINE_HEIGHT, color: "#8b929a" } },
-                            ...toggleKeyHint(state).map((line) => h("div", { key: line }, line))),
-                        ...VALUE_COLUMN,
-                    },
-                        columnValue(h(DialogButton, {
-                            // Off with no game using physical keys in focus: the mode
-                            // would not change, and the button would only flicker.
-                            disabled: !game?.physical || !state?.xim_running || !state?.mode_switchable,
-                            onClick: onModeButton,
-                            style: { minWidth: "56px", width: "56px", height: "36px", padding: 0, fontSize: "20px" },
-                        }, hangulMode ? "가" : "A"))))),
-            !remotePlay && isEnabled && h(SendMethodRows, { state, game, isEnabled, ...{
+            settingRows && h(SendMethodRows, { state, game, isEnabled, ...{
                     onMethodChange,
                     onHoldChange: onBackspaceHoldChange,
                     onEraseTextChange: onOptionToggle("erase_text"),
@@ -1192,19 +1388,21 @@ export function App() {
                     onImeWakeChange: onOptionToggle("ime_wake"),
                     onEnterCommitChange: onOptionToggle("enter_commit"),
                     onWakeWaitChange,
-                } })),
-        h("div", { style: SECTION_PULLED_UP }, h(PanelSection, { title: "편의 기능" },
-            h(PanelSectionRow, null,
-                h(Field, {
-                    label: h("span", { style: { whiteSpace: "nowrap" } }, "엔터 눌러도 키보드 유지"),
-                    bottomSeparator: "none",
-                    ...VALUE_COLUMN,
-                },
-                    columnValue(h("div", { style: { position: "relative", left: "3px" } },
-                        h(Toggle, {
-                            value: state?.keep_keyboard_on_enter ?? true,
-                            onChange: onKeepKeyboardChange,
-                        }))))),
+                } }),
+            // For any game shown, registered or not.
+            shownId !== null && h(LocaleOptionRows, { key: `locale-${shownId}`, appId: shownId, running: shownRunning, last: !settingRows }),
+            // For the running game too, which is told to start again as it is taken out.
+            settingRows && h(PanelSectionRow, { key: "remove" },
+                h(ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => onRemove(shownId!) }, "이 게임 등록 해제"))),
+        convenience: () => h(PanelSection, null,
+            h(GroupHeading, { title: "Steam 가상 키보드" }),
+            // No line under it: the headings of this tab have them.
+            h(ToggleRow, {
+                label: labelWithNote("Enter 눌러도 키보드 유지", "Enter를 눌러도 키보드를 닫지 않아요.", "채팅을 이어서 칠 때 편해요."),
+                value: state?.keep_keyboard_on_enter ?? true,
+                onChange: onKeepKeyboardChange,
+                top: true,
+            }),
 
             h(PanelSectionRow, null,
                 h(SliderField, {
@@ -1213,7 +1411,7 @@ export function App() {
                     min: KEYBOARD_OPACITY_MIN,
                     max: KEYBOARD_OPACITY_MAX,
                     step: KEYBOARD_OPACITY_STEP,
-                    bottomSeparator: opacityInUse ? "none" : "standard",
+                    bottomSeparator: "none",
                     onChange: onOpacityChange,
                 })),
             // Only while the keyboard is see-through, which is when it matters.
@@ -1221,15 +1419,20 @@ export function App() {
                 label: labelWithNote("데스크톱 모드에서 끄기", "키보드 불투명도를 게임 모드에만 적용해요."),
                 value: Boolean(state?.opacity_off_on_desktop),
                 onChange: onOpacityOffOnDesktopChange,
-                // The line above the 고급 button, as the slider draws when this is hidden.
-                separator: true,
-            }))),
-        h(AdvancedSections, {
+            }),
+            h(ToggleKeyRows, { key: "toggleKeys", state, onToggleKeyChange })),
+        advanced: () => h(AdvancedRows, {
+            globe: globeFallback,
             state,
             onPausedChange,
-            onToggleKeyChange,
         }),
-        h(GameSection, { state, runningAppId: appId, onRemove, onAdd: openAddPicker }));
+    };
+
+    return h("div", { ref: (element: HTMLElement | null) => { panelTop = element; } },
+        h(TabRow, { tab, onTab: setTab, shownAt: () => panelShownAt, group: TopRow, warned: card.tone === "warn" ? "game" : undefined, ...pinnedTabs }),
+        // What could not be done, over any tab.
+        message ? h(PanelSection, null, alertRow(undefined, message)) : null,
+        h(TabPage, { tab }, pages[tab]()));
 }
 
 // A game turned on: the launch option added, then the game registered. If the backend
@@ -1247,6 +1450,25 @@ export async function enableWithLaunchOption(app: SteamApp, appId: AppId): Promi
     }
 }
 
+// Asked before a registered game is taken out: guarded as the question below is.
+export function confirmRemove(name: string): Promise<boolean> {
+    return new Promise((resolve) => {
+        const answer = (yes: boolean) => () => {
+            noteModalClosed();
+            resolve(yes && Date.now() - modalShownAt >= OPEN_ECHO_MS);
+        };
+        guardOpenEcho();
+        showModal(h(ConfirmModal, {
+            strTitle: "이 게임의 등록을 해제할까요?",
+            strDescription: `이 계정에서 ${name}의 등록과 실행 옵션의 XMODIFIERS를 지워요. 다른 계정에도 등록된 게임이면 설정은 남아요.`,
+            strOKButtonText: "해제",
+            strCancelButtonText: "취소",
+            onOK: answer(true),
+            onCancel: answer(false),
+        }));
+    });
+}
+
 // Asked as a game with no Wine program is turned on: true to go on. Guarded as the
 // picker is, as it opens (guardOpenEcho) and as it closes (modalEchoed); an answer
 // that comes too soon after it appeared is the A that opened it, and turns nothing
@@ -1260,8 +1482,8 @@ export function confirmWithoutWine(): Promise<boolean> {
         guardOpenEcho();
         showModal(h(ConfirmModal, {
             strTitle: "Proton 게임이 아닐 수 있어요",
-            strDescription: "이 게임에서 Proton(Wine) 프로그램을 찾지 못했어요. Proton 게임이 아니면(Linux 게임, Flatpak 앱 등) 한글 입력이 제대로 되지 않을 수 있어요. 그래도 사용할까요?",
-            strOKButtonText: "사용",
+            strDescription: "이 게임에서 Proton(Wine) 프로그램을 찾지 못했어요. Proton 게임이 아니면(Linux 게임, Flatpak 앱 등) 한글 입력이 제대로 되지 않을 수 있어요. 그래도 등록할까요?",
+            strOKButtonText: "등록",
             strCancelButtonText: "취소",
             onOK: answer(true),
             onCancel: answer(false),

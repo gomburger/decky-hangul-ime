@@ -666,6 +666,76 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(list(fresh.games), ["4"])
         self.assertEqual(bridge.account, "200")
 
+    def test_accounts_share_a_games_options(self):
+        plugin, bridge = self.backend.Plugin, self.backend.bridge
+        run(plugin.set_game_enabled(plugin, "3", True))
+        run(plugin.set_send_method(plugin, "3", "paste"))
+        run(plugin.set_account(plugin, "200"))
+        run(plugin.set_game_enabled(plugin, "3", True))
+        self.assertTrue(bridge.games["3"]["paste"])  # as the first account had it
+        run(plugin.set_game_setting(plugin, "3", "english_on_close", False))
+        fresh = self.backend.Bridge()
+        fresh.load()
+        fresh.use_account(ACCOUNT)
+        self.assertFalse(fresh.games["3"]["english_on_close"])  # changed in the other
+        # Taken out of one account, it stays in the other, options and all.
+        run(plugin.remove_game(plugin, "3"))
+        self.assertEqual(run(plugin.get_state(plugin))["games"], {})
+        run(plugin.set_account(plugin, ACCOUNT))
+        self.assertTrue(bridge.games["3"]["paste"])
+        # Out of the last, its options are forgotten.
+        run(plugin.remove_game(plugin, "3"))
+        run(plugin.set_game_enabled(plugin, "3", True))
+        self.assertEqual(bridge.games["3"], self.backend.new_game())
+        # Nothing differed, so nothing was copied.
+        self.assertFalse(os.path.exists(self.backend.UNSHARED_SETTINGS_FILE))
+
+    def test_options_saved_apart_become_the_current_accounts(self):
+        os.makedirs(os.path.dirname(self.backend.SETTINGS_FILE), exist_ok=True)
+        old = {"accounts": {
+            "200": {"3": {"paste": True}, "4": {"direct": True}, "5": {"direct": True}},
+            "300": {"5": {"paste": True}},
+            ACCOUNT: {"3": {"erase_text": True}},
+        }}
+        with open(self.backend.SETTINGS_FILE, "w", encoding="utf-8") as settings:
+            json.dump(old, settings)
+        plugin, bridge = self.backend.Plugin, self.backend.bridge
+        bridge.account = None
+        bridge.load()
+        run(plugin.set_account(plugin, ACCOUNT))
+        accounts = bridge.accounts
+        # Which games are registered stays each account's own.
+        self.assertEqual({account: sorted(games) for account, games in accounts.items()},
+                         {"200": ["3", "4", "5"], "300": ["5"], ACCOUNT: ["3"]})
+        self.assertTrue(accounts["200"]["3"]["erase_text"])
+        self.assertFalse(accounts["200"]["3"]["paste"])
+        self.assertTrue(accounts["200"]["4"]["direct"])
+        self.assertTrue(accounts["300"]["5"]["direct"])  # the first's, where this one has none
+        # The file as it was is kept, and not written over later.
+        with open(self.backend.UNSHARED_SETTINGS_FILE, encoding="utf-8") as kept:
+            self.assertEqual(json.load(kept), old)
+        bridge.load()
+        bridge.accounts["200"]["3"]["paste"] = True
+        bridge.account = None
+        run(plugin.set_account(plugin, ACCOUNT))
+        with open(self.backend.UNSHARED_SETTINGS_FILE, encoding="utf-8") as kept:
+            self.assertEqual(json.load(kept), old)
+
+    def test_options_are_shared_even_where_no_copy_can_be_kept(self):
+        bridge = self.backend.bridge  # no settings file to copy
+        bridge.accounts["200"] = {"3": self.backend.new_game() | {"paste": True}}
+        bridge.accounts["300"] = {"3": self.backend.new_game()}
+        with self.assertLogs("hangul-ime-bridge", "WARNING"):
+            bridge.use_account("300")
+        self.assertFalse(bridge.accounts["200"]["3"]["paste"])
+
+    def test_an_older_game_claimed_has_the_options_of_another_account(self):
+        bridge = self.backend.bridge
+        bridge.legacy_games = {"8": self.backend.new_game()}
+        bridge.accounts["200"] = {"8": self.backend.new_game() | {"paste": True}}
+        bridge.claim_games(["8"])
+        self.assertTrue(bridge.games["8"]["paste"])
+
     def test_switching_account_leaves_the_game(self):
         bridge = self.backend.bridge
         bridge.game_window, bridge.active_game, bridge.in_game = 5, "3", True

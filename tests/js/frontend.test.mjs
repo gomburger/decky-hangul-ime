@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
-    NO_WINE_WAIT_MS, addOption, afterOneKey, batchTextDue, gameChoices, hasWineProgram, isInputRowState, isProtonTool, keyboardModeDue,
-    nextClassSearchAt, pasteMode, removeOption, runsWithoutWine, stillTyping, toggleOn, withLocaleOption, withoutCapsLock,
+    NO_WINE_WAIT_MS, addOption, afterOneKey, batchTextDue, gameChoices, gameToShow, gamesByRecent, hasWineProgram, isInputRowState, isProtonTool, keyboardModeDue,
+    nextClassSearchAt, pasteMode, removeOption, runsWithoutWine, stillTyping, tabsFold, toggleOn, withLocaleOption, withoutCapsLock,
 } from "../../src/pure.ts";
 
 const OPTION = "XMODIFIERS=@im=hangulbridge";
@@ -231,5 +231,62 @@ describe("paste mode", () => {
     test("a game saved before there was a choice holds until Enter", () => {
         assert.equal(pasteMode({}), "batch");
         assert.equal(pasteMode(null), "batch");
+    });
+});
+
+describe("the game the panel shows", () => {
+    const registered = ["100", "200"];
+
+    test("the running game shows first, registered or not", () => {
+        assert.equal(gameToShow("200", registered, null), "200");
+        assert.equal(gameToShow("300", registered, null), "300");
+    });
+
+    test("one chosen in the panel shows instead, while it is registered or runs", () => {
+        assert.equal(gameToShow("200", registered, "100"), "100");
+        assert.equal(gameToShow("300", registered, "300"), "300");
+        assert.equal(gameToShow(null, registered, "200"), "200");
+        // Removed since, or added and not yet registered: as if none were chosen.
+        assert.equal(gameToShow("200", registered, "999"), "200");
+        assert.equal(gameToShow(null, registered, "999"), null);
+    });
+
+    test("with no game running, none until one is chosen", () => {
+        assert.equal(gameToShow(null, registered, null), null);
+        assert.equal(gameToShow(null, [], null), null);
+        assert.equal(gameToShow(null, [], "100"), null);
+    });
+});
+
+describe("the games to choose from", () => {
+    const game = (appId, name, playedAt) => ({ appId, name, playedAt });
+    const order = (games, running) => gamesByRecent(games, running).map((one) => one.appId);
+
+    test("the one played last comes first", () => {
+        assert.deepEqual(order([game("1", "가", 100), game("2", "나", 300), game("3", "다", 200)], null), ["2", "3", "1"]);
+    });
+
+    test("the running one comes before all, whenever Steam says it was last played", () => {
+        assert.deepEqual(order([game("1", "가", 100), game("2", "나", 300), game("3", "다", 0)], "3"), ["3", "2", "1"]);
+    });
+
+    test("games with the same time, or none, go by name", () => {
+        assert.deepEqual(order([game("1", "다", 0), game("2", "가", 0), game("3", "나", 50)], null), ["3", "2", "1"]);
+    });
+
+    test("the list handed in is left as it was", () => {
+        const games = [game("1", "가", 100), game("2", "나", 300)];
+        gamesByRecent(games, null);
+        assert.deepEqual(games.map((one) => one.appId), ["1", "2"]);
+    });
+});
+
+describe("the pinned tabs' names", () => {
+    test("fold away over the first pixels the panel scrolls, and stay folded further down", () => {
+        assert.equal(tabsFold(0, 18), 0);
+        assert.equal(tabsFold(9, 18), 0.5);
+        assert.equal(tabsFold(18, 18), 1);
+        assert.equal(tabsFold(400, 18), 1);
+        assert.equal(tabsFold(-3, 18), 0);  // pulled past the top
     });
 });

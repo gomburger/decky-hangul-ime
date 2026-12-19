@@ -22,14 +22,14 @@
 //   too (learnKeyboardBackdrop), only where it holds nothing else: not found, the
 //   backdrop shows through the keyboard.
 // - @decky/ui's findSP (guardOpenEcho, panel.ts): none, and a picker's echoed A press is not dropped.
-// - @decky/ui's Router.MainRunningApp (LocaleOptionSection and the game toggle,
-//   panel.ts): no app, and
-//   the panel shows no game to set.
+// - @decky/ui's Router.MainRunningApp (the game tab, panel.ts): no app, and the
+//   panel shows no running game, only the registered ones to choose from.
 //
 // SteamClient
 // - Apps.RegisterForAppDetails, Set(Shortcut|App)LaunchOptions (readLaunchOptions,
 //   applyLaunchOptions, applyLocaleOption): no answer in 5 s, and the panel says the options could
-//   not be read.
+//   not be read. Not told of a game's options (followLaunchOption), the panel shows
+//   no button to put the option back for a game that does not run.
 // - Apps.RegisterForAppDetails' strCompatToolName, for the apps in the global
 //   collectionStore's localGamesCollection and deckDesktopApps (protonGames, the
 //   panel's game picker): the store gone, the picker lists no game; an app with no
@@ -64,6 +64,10 @@
 // - VirtualKeyboardManager.HandleVirtualKeyDown (sendLetter), KeyboardLocation
 //   (keyboardAtTop: "center-bottom" or "center-top"; without it, measured from the
 //   element).
+// - The keyboard's settings, the export with GetKeyboardLayoutSettings, searched for
+//   with findModule (keyboardLayouts): not found, or its selectedLayouts and
+//   currentLayout gone, the globe key goes between Hangul and English, looking at the
+//   layout until it shows, however many there are (readLayouts in keyboard.ts).
 //
 // The keyboard component, found through React's fiber
 // - __reactFiber$ up from a [data-key] element to the component with
@@ -74,16 +78,42 @@
 //   setState are wrapped (patchKeyboardClass, keyboard.ts) and put back on
 //   dismount (unpatchKeyboardClasses). Missing optional ones are left unwrapped: the globe
 //   key then hides with one layout, and long presses show extended characters.
-// - Its state: standardLayout.name, layoutState, toggleStates (layoutName,
+// - Its setState({ standardLayout }) as the globe key changes the layout: what the
+//   mode follows (noteLayoutChange, keyboard.ts). Not called so, the mode goes with the
+//   layout as it shows, a moment later (lookAfterGlobe), and the panel's light for the
+//   Steam keyboard turns yellow.
+// - Its state: standardLayout.name and .layout, layoutState, toggleStates (layoutName,
 //   hangulShowing, typeLetter, followLayout, all in keyboard.ts). No fallback of its own: renamed,
 //   the layout is not followed and Hangul is not seen as showing. Look here when
 //   the keyboard opens on the wrong layout.
+// - Its context, the IBus input context its TypeKeyInternal types through, read before
+//   it first waits: without it, Steam types the letter itself (typeAsShown, keyboard.ts).
+//   Kept elsewhere, an English layout may type Hangul after the globe key is pressed
+//   quickly, as without the plugin.
 // - The input row's hook, found by its state's shape (findInputRowHook;
 //   isInputRowState in pure.ts): not found, the backend is told (setBatchRowMissing), and
 //   the Steam keyboard's text is pasted as it is typed rather than held.
 // - SP_REACTDOM.flushSync (drawNow, as the input row is put back in batch-row.ts):
 //   without it, the row put back shows a frame later, and flickers.
 // - The panel's navigation node, TakeFocus (takeSteamFocus): else a browser focus.
+// - A tab's navigation node, which its Focusable hands down as a React context, and
+//   its BTakeFocus (takeTabFocus): else takeSteamFocus.
+//
+// The panel's tabs (tabs.ts)
+// - SteamUIStore.GamepadUIAudio.PlayNavSound (playTabSound): L1 and R1 change the
+//   panel's tab in silence.
+// - The vgp_onbuttondown DOM event on the panel's element (useTab in tabs.ts): L1 and
+//   R1 do not change its tab; focus on a tab still does.
+// - /steaminputglyphs/sd_l1.svg and sd_r1.svg on steamloopback.host (BumperGlyph in
+//   tabs.ts): L1 and R1 beside the tabs show by name.
+// - The Quick Access scroller, found by its overflow style, and its
+//   scroll-padding-top (usePinnedTabs in tabs.ts): not found, the tabs scroll away
+//   with the panel, their names unfolded.
+// - appStore.GetAppOverviewByAppID's display_name and rt_last_time_played (gameName,
+//   gameLastPlayed in panel.ts; the game tab's picker): no name, the app's id shows;
+//   no time, the registered games are listed by name. Its app_type (steamAppOf in
+//   panel.ts): none, and a non-Steam game's launch options are read and set
+//   through the calls for a Steam game's, which may not reach them.
 import { findModule } from "@decky/ui";
 import { noteHostToggle, notifyChange } from "./backend";
 import { addOption, gameChoices, isInputRowState, isProtonTool, nextClassSearchAt, removeOption, withLocaleOption } from "./pure";
@@ -131,6 +161,35 @@ export function restoreKeyboards() {
         manager.m_bDismissOnEnter = stored;
     }
     keptOpen.clear();
+}
+
+// The layouts chosen in Steam's keyboard settings, by Steam's numbers; null where they
+// cannot be read. As Steam does, the one in use counts though it is not among those
+// chosen. What holds them is searched for once, through every module.
+let keyboardSettings: any = null;
+
+export function keyboardLayouts(): number[] | null {
+    try {
+        if (!keyboardSettings) findModule((module: any) => {
+            for (const name of Object.keys(module ?? {})) {
+                try {
+                    if (typeof module[name]?.GetKeyboardLayoutSettings !== "function") continue;
+                    keyboardSettings = module[name];
+                    return true;
+                }
+                catch {
+                    /* an export that cannot be read is not the one */
+                }
+            }
+            return false;
+        });
+        const { selectedLayouts, currentLayout } = keyboardSettings.GetKeyboardLayoutSettings();
+        const chosen: number[] = Array.from(selectedLayouts);
+        return chosen.length ? [...new Set([...chosen, currentLayout])] : [];
+    }
+    catch {
+        return null;
+    }
 }
 
 // The keyboard's style classes are hashed and change with Steam updates, so they
@@ -506,6 +565,23 @@ export function readLaunchOptions(appId: number, isShortcut: boolean): Promise<s
     });
 }
 
+// Tells whether the game lacks the launch option and can be given it, at first and
+// each time its details change, until stopped. Never told where Steam does not answer.
+// Of a game not in the library, as a non-Steam one taken out of it, Steam answers with
+// no options at all, not even empty ones: nothing to put back there.
+export function followLaunchOption(app: SteamApp, tell: (lacking: boolean) => void): () => void {
+    try {
+        const registration = SteamClient.Apps.RegisterForAppDetails(app.appid, (details: any) => {
+            const options = app.app_type === SHORTCUT_APP_TYPE ? details?.strShortcutLaunchOptions : details?.strLaunchOptions;
+            tell(typeof options === "string" && addOption(options) !== options);
+        });
+        return () => registration?.unregister?.();
+    }
+    catch {
+        return () => {};  // Steam changed: the panel goes on without the button
+    }
+}
+
 // Returns whether the options changed: false where they had it, or did not, already.
 export async function applyLaunchOptions(app: SteamApp, enabled: boolean): Promise<boolean> {
     const isShortcut = app.app_type === SHORTCUT_APP_TYPE;
@@ -543,6 +619,39 @@ export function takeSteamFocus(element: Element | null | undefined) {
         }
     }
     target.focus?.();
+}
+
+// Focus on one of the panel's tabs, as L1 or R1 shows it: through the node its
+// Focusable hands down as a context, found on the element's fibers as a value that
+// can take focus. Steam hears of a browser focus only as it changes: where the two
+// had come apart, the next tab showed and the focus stayed on the last one (Screen
+// Recorder, 2026-12-15).
+const FOCUS_FROM_APPLICATION = 2;
+
+export function takeTabFocus(element: Element | null | undefined) {
+    const target: any = element;
+    if (!target) return;
+    const fiberKey = Object.keys(target).find((key) => key.startsWith("__reactFiber$"));
+    for (let fiber = fiberKey ? target[fiberKey] : null, level = 0; fiber && level < 30; fiber = fiber.return, level++) {
+        const node = fiber.memoizedProps?.value;
+        if (typeof node?.BTakeFocus !== "function") continue;
+        if (node.BTakeFocus(FOCUS_FROM_APPLICATION)) return;
+        break;
+    }
+    takeSteamFocus(element);
+}
+
+// The sound of Steam's own tabs as L1 or R1 changes them, or finds no more that way.
+const TAB_SOUND = 20;
+const NO_TAB_SOUND = 25;
+
+export function playTabSound(changed: boolean) {
+    try {
+        window.SteamUIStore?.GamepadUIAudio?.PlayNavSound?.(changed ? TAB_SOUND : NO_TAB_SOUND);
+    }
+    catch {
+        // Steam changed: no sound.
+    }
 }
 
 // Steam tells when a game or a Remote Play stream starts or ends: the backend looks

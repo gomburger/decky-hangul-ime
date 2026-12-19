@@ -1,9 +1,8 @@
 import { eventsHeard, getKeyboardMode, setKeyboardHangul } from "./backend";
 import type { KeyboardMode } from "./backend";
-import { h } from "./shared";
 import { applyKeyboardOpacity, fitPagesToKeyboards } from "./opacity";
-import { afterOneKey, keyboardModeDue, stillTyping, toggleOn, withoutCapsLock } from "./pure";
-import { keyboardShown, learnFromKeyboard, reactInstanceWithMethod, sendHostToggle, sendLetter, steamDocuments, typingIntoGame, watchKeyboardShown } from "./steam-internals";
+import { ENGINE_LAYOUT_IDS, ENGLISH_LAYOUT_IDS, afterOneKey, keyboardModeDue, koreanAndEnglishOnly, leavesHangulFor, manyWithKorean, stillTyping, toggleOn, withoutCapsLock } from "./pure";
+import { keyboardLayouts, keyboardShown, learnFromKeyboard, reactInstanceWithMethod, sendHostToggle, sendLetter, steamDocuments, typingIntoGame, watchKeyboardShown } from "./steam-internals";
 import type { SteamKeyboard } from "./steam-internals";
 
 // The keyboard class's own methods, kept as patchKeyboardClass found them; a key as
@@ -16,7 +15,10 @@ type KeyboardStateUpdate = any;
 // What is kept for each keyboard: the layout it was last seen on, whether the globe
 // key is switching it, towards English, how many globe keys that switch has typed,
 // the layout the last one was typed on and when, the switch's next look, and
-// whether it has no Korean layout.
+// whether it has no Korean layout. Where the globe key goes through all the layouts,
+// those chosen in Steam's settings (readLayouts), when Steam last told of a change of
+// layout, which shows a little later, and, until it tells of a globe key's, the layout
+// that key was pressed on, when, and the next look at what shows (lookAfterGlobe).
 interface KeyboardState {
     layout: string | undefined;
     switching: boolean;
@@ -26,6 +28,11 @@ interface KeyboardState {
     pressedOn?: string;
     pressedAt?: number;
     nextLook?: ReturnType<typeof setTimeout>;
+    cycled?: number[] | null;
+    toldAt?: number;
+    globeFrom?: string;
+    globeAt?: number;
+    globeLook?: ReturnType<typeof setTimeout>;
 }
 
 // The Steam keyboard, in a game that uses the bridge. Its Korean layout types each
@@ -34,8 +41,14 @@ interface KeyboardState {
 // - the Korean layout shows as it is, but each jamo key types the letter at its
 //   place, which is composed into Hangul like a physical keyboard's, and Hangul
 //   mode follows the layout: on with the Korean layout, off with any other,
-// - the globe key switches between the Korean layout and the others, as Hangul and
-//   English; with no Korean layout, it turns Hangul mode on and off,
+// - the globe key goes to the next layout at each press, as Steam's own, and Hangul
+//   mode follows the layout as Steam tells of its change (noteLayoutChange), or, should
+//   Steam no longer tell, as it shows (lookAfterGlobe). The Hangul key and the panel's
+//   card go between the Korean and an English layout, past any others. That is with
+//   the Korean layout and an English one, or two others or more. Else, where the
+//   layouts cannot be read, and in Remote Play, where the host is switched before the
+//   layout, the globe key switches between the Korean layout and the others, as Hangul
+//   and English; with no Korean layout, it turns Hangul mode on and off,
 // - while Hangul shows, Caps Lock does nothing, and long presses bring up no
 //   extended characters.
 // All of it only while typing into the game: Steam's own text fields, as in the
@@ -60,6 +73,8 @@ export const EMPTY_INPUT_ROW = " ";
 export const GLOBE_KEY = "SwitchKeys_Layout";
 export const KOREAN_LAYOUT = "korean";
 export const LAYOUT_SWITCH_TRIES = 6;
+// With all of Steam's layouts to go through: more than it has.
+export const ALL_LAYOUTS_TRIES = 40;
 // Switching the layout, how often it is looked at, and how long a globe key may
 // take to show before it is pressed again: pressed before it shows, it would go
 // one layout past.
@@ -126,12 +141,42 @@ export function hasManyLayouts(keyboard: SteamKeyboard, own: OwnMethods) {
     return typeof own.BIsKeyEnabled === "function" ? own.BIsKeyEnabled.call(keyboard, GLOBE_KEY) : true;
 }
 
+// Steam was seen to change the layout at a globe key without telling of it: what it
+// tells is then not waited for, until this plugin or Steam starts again. The panel's
+// light for the Steam keyboard shows it.
+export let globeFallback = false;
+
+// The layouts the globe key goes through one at a time, read as a keyboard opens;
+// null where it goes between Hangul and English.
+function readLayouts(): number[] | null {
+    const layouts = keyboardLayouts();
+    return manyWithKorean(layouts) || koreanAndEnglishOnly(layouts) ? layouts : null;
+}
+
+export function cycledLayouts(keyboard: SteamKeyboard): number[] | null {
+    const layouts = keyboardMode.remote ? null : keyboardState(keyboard).cycled ?? null;
+    // With two, a switch that looks at the layout until it shows does as well.
+    return globeFallback && koreanAndEnglishOnly(layouts) ? null : layouts;
+}
+
+// The English layout typed on last, by Steam's number, kept through openings.
+export let lastEnglish: number | null = null;
+
+// Whether the layout showing is the one a switch goes to.
+function showsWanted(keyboard: SteamKeyboard, toKorean: boolean) {
+    const layouts = cycledLayouts(keyboard);
+    if (toKorean || !layouts) return showsKorean(keyboard) === toKorean;
+    return leavesHangulFor(keyboard.state?.standardLayout?.layout, layouts, lastEnglish);
+}
+
 export function typeLetter(keyboard: SteamKeyboard, letter: string, key: SteamKey) {
     const toggles = keyboard.state?.toggleStates ?? {};
     const shift = Boolean(key.strShifted) || toggleOn(toggles.Shift);
-    // Switching to Hangul, the daemon may not compose yet: the letter waits.
+    // Switching to Hangul, the daemon may not compose yet: the letter waits. While a
+    // switch is asked for, the mode last heard of says nothing: pressed quickly, the
+    // daemon may have changed since.
     const waiting = hangulTarget === true || switchingToKorean(keyboard);
-    if (waiting && !keyboardMode.hangul && !keyboardMode.remote) heldLetters.push({ keyboard, letter, shift });
+    if (waiting && (hangulTarget !== null || !keyboardMode.hangul) && !keyboardMode.remote) heldLetters.push({ keyboard, letter, shift });
     else sendLetter(keyboard, letter, shift);
     keyboard.setState((state: any) => ({
         ...state,
@@ -157,17 +202,52 @@ export function switchingToKorean(keyboard: SteamKeyboard) {
 }
 
 // From the globe key until the daemon has left Hangul mode, it would compose what is
-// typed, so keys wait, whatever the keyboard already shows.
+// typed, so keys wait, whatever the keyboard already shows, and whatever mode was last
+// heard of: an answer that Hangul is on is not taken once English is asked for. Not
+// what is typed on the Korean layout when already on the way back to it: letters.
 export function goingToEnglish(keyboard: SteamKeyboard) {
     // In Remote Play the host composes: nothing here has to wait for a mode.
     if (!keyboardMode.active || keyboardMode.remote || !typingIntoGame(keyboard)) return false;
-    return keyboardState(keyboard).toEnglish === true || (hangulTarget === false && keyboardMode.hangul);
+    if (switchingToKorean(keyboard) && showsKorean(keyboard)) return false;
+    return keyboardState(keyboard).toEnglish === true || hangulTarget === false;
 }
 
 export function releaseHeldKeys() {
     const held = heldKeys;
     heldKeys = [];
-    for (const { keyboard, own, key } of held) own.TypeKeyInternal.call(keyboard, key);
+    typeHeldKeys(held);
+}
+
+function typeHeldKeys(held: typeof heldKeys) {
+    for (const { keyboard, own, key, asShown } of held) {
+        if (asShown) typeAsShown(keyboard, own, key);
+        else own.TypeKeyInternal.call(keyboard, key);
+    }
+}
+
+// Whether a key typed now is to come out as it shows: into the game, on a layout Steam
+// has no IBus engine for. Steam turns on the engine of the Korean layout only after
+// saving its settings, and does not give that up if the layout changes meanwhile: the
+// globe key pressed quickly can leave Hangul on under an English layout, for good.
+export function typesAsShown(keyboard: SteamKeyboard) {
+    const layout = keyboard.state?.standardLayout?.layout;
+    return typeof layout === "number" && !ENGINE_LAYOUT_IDS.includes(layout)
+        && keyboardMode.active && typingIntoGame(keyboard);
+}
+
+// Type a key Steam's way, but past IBus, whichever engine it has on: Steam looks for
+// its input context as it starts, and without one types the letter itself.
+export function typeAsShown(keyboard: SteamKeyboard, own: OwnMethods, key: SteamKey) {
+    const context = keyboard.context;
+    if (!context) return own.TypeKeyInternal.call(keyboard, key);
+    keyboard.context = null;
+    try {
+        return own.TypeKeyInternal.call(keyboard, key);
+    }
+    finally {
+        // Not if React, drawing it meanwhile, has given it one.
+        if (keyboard.context === null) keyboard.context = context;
+    }
 }
 
 export function patchKeyboardClass(keyboard: SteamKeyboard) {
@@ -186,8 +266,10 @@ export function patchKeyboardClass(keyboard: SteamKeyboard) {
             pressGlobe(this, own);
             return undefined;
         }
+        // Typed before the next look at a layout Steam did not tell of.
+        lookAfterGlobe(this);
         if (goingToEnglish(this)) {
-            heldKeys.push({ keyboard: this, own, key });
+            heldKeys.push({ keyboard: this, own, key, asShown: typesAsShown(this) });
             return undefined;
         }
         if (key?.strKey === CAPS_LOCK_KEY && hostToggleShowing(this)) {
@@ -208,6 +290,9 @@ export function patchKeyboardClass(keyboard: SteamKeyboard) {
                 return undefined;
             }
         }
+        const layout = this.state?.standardLayout?.layout;
+        if (key?.strKey !== GLOBE_KEY && ENGLISH_LAYOUT_IDS.includes(layout)) lastEnglish = layout;
+        if (typesAsShown(this)) return typeAsShown(this, own, key);
         return own.TypeKeyInternal.call(this, key);
     };
     if (typeof own.BIsKeyEnabled === "function") {
@@ -235,6 +320,7 @@ export function patchKeyboardClass(keyboard: SteamKeyboard) {
     // The left stick's click turns Caps Lock on here, not through TypeKeyInternal: in
     // Remote Play that is the host's switch too.
     prototype.setState = function (this: SteamKeyboard, update: any, callback: any) {
+        noteLayoutChange(this, update);
         const remoteKorean = hostToggleShowing(this);
         if (!remoteKorean && !hangulShowing(this)) return own.setState.call(this, update, callback);
         const keyboard = this;
@@ -263,6 +349,7 @@ export function unpatchKeyboardClasses() {
         else delete prototype.setState;
     }
     patchedKeyboardClasses.clear();
+    globeFallback = false;
 }
 
 // Press the globe key Steam's way until the layout is the one wanted, or give up.
@@ -286,7 +373,7 @@ export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
         const toKorean = !state.toEnglish;
         const name = layoutName(keyboard);
         const shown = name !== state.pressedOn || Date.now() - state.pressedAt! >= LAYOUT_SHOW_MS;
-        if (shown && showsKorean(keyboard) === toKorean) {
+        if (shown && showsWanted(keyboard, toKorean)) {
             state.switching = false;
             state.toEnglish = false;
             state.layout = name;
@@ -297,7 +384,7 @@ export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
             state.switching = false;  // closed meanwhile: done again as it opens
             state.toEnglish = false;
             // Typing is over: letters held for Hangul would come out later, elsewhere.
-            if (hangulTarget === null) heldLetters = heldLetters.filter((held) => held.keyboard !== keyboard);
+            dropHeldLetters(keyboard);
             releaseHeldKeys();
             return;
         }
@@ -305,7 +392,9 @@ export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
             state.nextLook = setTimeout(step, LAYOUT_SWITCH_STEP_MS);
             return;
         }
-        if (state.tries! >= LAYOUT_SWITCH_TRIES) {
+        const layouts = cycledLayouts(keyboard);
+        const tries = !layouts ? LAYOUT_SWITCH_TRIES : layouts.length || ALL_LAYOUTS_TRIES;
+        if (state.tries! >= tries) {
             state.switching = false;
             state.toEnglish = false;
             releaseHeldKeys();
@@ -325,12 +414,78 @@ export function switchLayout(keyboard: SteamKeyboard, toKorean: boolean) {
     step();
 }
 
+function dropHeldLetters(keyboard: SteamKeyboard) {
+    if (hangulTarget === null) heldLetters = heldLetters.filter((held) => held.keyboard !== keyboard);
+}
+
+// Where the globe key goes through all the layouts: Steam tells its keyboard of the
+// next one as it is pressed, before it shows, and Hangul mode goes with it at once, so
+// that what is typed next waits for the mode as in a switch. A switch looks at the
+// layouts it passes itself.
+export function noteLayoutChange(keyboard: SteamKeyboard, update: KeyboardStateUpdate) {
+    const name = update?.standardLayout?.name;
+    if (!name) return;
+    const state = keyboardState(keyboard);
+    stopLookingAfterGlobe(state);
+    if (!keyboardMode.active || !cycledLayouts(keyboard)) return;
+    if (state.switching || !keyboardShown(keyboard) || !typingIntoGame(keyboard)) return;
+    state.layout = name;
+    state.toldAt = Date.now();
+    if (name === KOREAN_LAYOUT) state.noKorean = false;
+    switchHangulMode(name === KOREAN_LAYOUT);
+}
+
+function stopLookingAfterGlobe(state: KeyboardState) {
+    clearTimeout(state.globeLook);
+    state.globeFrom = undefined;
+}
+
+// A globe key Steam has not told of: its layout may not change at all, as with a key
+// that did not take, or change untold, as after a Steam update that renames what is
+// looked for. Only the second is the fallback's: the mode then goes with the layout as
+// it shows, looked at every step for as long as it may take.
+function lookAfterGlobe(keyboard: SteamKeyboard) {
+    const state = keyboardState(keyboard);
+    if (state.globeFrom === undefined) return;
+    clearTimeout(state.globeLook);
+    if (state.switching || !keyboardMode.active || !keyboardShown(keyboard) || !typingIntoGame(keyboard)) {
+        stopLookingAfterGlobe(state);
+        return;
+    }
+    const name = layoutName(keyboard);
+    if (name && name !== state.globeFrom) {
+        if (!globeFallback) console.warn("Hangul IME Bridge: Steam did not tell of the globe key's layout; following what shows instead.");
+        globeFallback = true;
+        state.globeFrom = name;
+        state.layout = name;
+        if (name === KOREAN_LAYOUT) state.noKorean = false;
+        switchHangulMode(name === KOREAN_LAYOUT);
+    }
+    if (!cycledLayouts(keyboard) || Date.now() - state.globeAt! >= LAYOUT_SHOW_MS) stopLookingAfterGlobe(state);
+    else state.globeLook = setTimeout(() => lookAfterGlobe(keyboard), LAYOUT_SWITCH_STEP_MS);
+}
+
 // In Remote Play the globe key also switches the host PC, by its Right Alt, sent
 // at once, so the keys typed after it reach the host in the new mode. The layout
 // switches once it is let go: a layout switching while it is held makes the host
 // switch more than once when pressed quickly (not when Right Alt goes alone).
 export function pressGlobe(keyboard: SteamKeyboard, own: OwnMethods) {
     const state = keyboardState(keyboard);
+    if (cycledLayouts(keyboard)) {
+        if (state.switching) {
+            // A switch still on its way past the layouts ends here: one on from where it is.
+            clearTimeout(state.nextLook);
+            state.switching = false;
+            state.toEnglish = false;
+            dropHeldLetters(keyboard);
+        }
+        // Pressed again before the last one shows, from the same layout still.
+        state.globeFrom ??= layoutName(keyboard);
+        state.globeAt = Date.now();
+        own.TypeKeyInternal.call(keyboard, { strKey: GLOBE_KEY });
+        lookAfterGlobe(keyboard);
+        return;
+    }
     const switchHere = () => {
         // Pressed again while switching, before the layout shows it: back the other
         // way from where it is going, not from what shows.
@@ -342,7 +497,7 @@ export function pressGlobe(keyboard: SteamKeyboard, own: OwnMethods) {
     else switchHere();
 }
 
-// The 가/A button in Remote Play: the panel is open over the stream, which then
+// The panel's card pressed in Remote Play: the panel is open over the stream, which then
 // gets no keys. Pressed twice, nothing is owed.
 export const PANEL_CLOSED_WAIT_MS = 300;
 export let hostToggleOwed = false;
@@ -596,7 +751,7 @@ export function unwatchKeyboards() {
 
 // The layout follows Hangul mode: as the keyboard opens, it shows the layout of the
 // mode it is in, whichever one Steam opened it on; and while it is open, a change of
-// mode some other way, as by the 가/A button or a physical Hangul key, changes the
+// mode some other way, as by the panel's card or a physical Hangul key, changes the
 // layout too. A change of layout while open, other than by the globe key, which is
 // already a change of mode, sets the mode.
 export function followLayout(keyboard: SteamKeyboard) {
@@ -607,6 +762,8 @@ export function followLayout(keyboard: SteamKeyboard) {
     const own = patchedKeyboardClasses.get(Object.getPrototypeOf(keyboard));
     const many = Boolean(own) && hasManyLayouts(keyboard, own);
     if (state.layout !== name) {
+        // Told of a change that does not show yet: the mode went with it already.
+        if (state.toldAt !== undefined && Date.now() - state.toldAt < LAYOUT_SHOW_MS) return;
         const opening = state.layout === undefined;
         state.layout = name;
         if (korean) state.noKorean = false;
@@ -671,9 +828,11 @@ export function updateKeyboards() {
         // all the same. Typing into Steam's own fields, it is Steam's as it is.
         if (!keyboardMode.active || !keyboardShown(keyboard) || !typingIntoGame(keyboard)) {
             if (!state.switching) state.layout = undefined;
+            state.toldAt = undefined;
             continue;
         }
         openForGame = keyboard;
+        if (state.layout === undefined) state.cycled = readLayouts();
         if (!keyboardOpenForGame) {
             keyboardOpenForGame = true;
             if (keyboardOpened(keyboard)) continue;
@@ -725,16 +884,34 @@ export function newerMode(mode: KeyboardMode): boolean {
 // Letters typed on the Korean layout while switching to Hangul: sent once it is on,
 // so they are composed rather than typed as English.
 export let heldLetters: { keyboard: SteamKeyboard; letter: string; shift: boolean }[] = [];
-export let heldKeys: { keyboard: SteamKeyboard; own: OwnMethods; key: SteamKey }[] = [];
+// Keys typed while switching to English, and whether the layout they were typed on, not
+// the one showing once they go, types as it shows.
+export let heldKeys: { keyboard: SteamKeyboard; own: OwnMethods; key: SteamKey; asShown: boolean }[] = [];
+
+// Type what waited for this mode. What was typed on the way to the other one, where a
+// keyboard is going already, waits for that.
+function sendHeld(hangul: boolean) {
+    const letters = hangul ? heldLetters : heldLetters.filter(({ keyboard }) => !switchingToKorean(keyboard));
+    heldLetters = heldLetters.filter((held) => !letters.includes(held));
+    // A keyboard closed meanwhile, or now on a text field of Steam's own: its letters
+    // were for the game, and would come out somewhere else.
+    const wanted = stillTyping(letters, (keyboard) => keyboardShown(keyboard) && typingIntoGame(keyboard));
+    for (const { keyboard, letter, shift } of wanted) sendLetter(keyboard, letter, shift);
+    const keys = hangul ? heldKeys.filter(({ keyboard }) => !goingToEnglish(keyboard)) : heldKeys;
+    heldKeys = heldKeys.filter((held) => !keys.includes(held));
+    typeHeldKeys(keys);
+}
 
 export async function switchHangulMode(on?: boolean) {
     const target = on ?? !(hangulTarget ?? keyboardMode.hangul);
     if (target === (hangulTarget ?? keyboardMode.hangul)) {
-        releaseHeldKeys();
+        // Asked for already, what waits for it goes as it is answered.
+        if (hangulTarget === null) sendHeld(target);
         return;
     }
     hangulTarget = target;
     modeSwitches += 1;
+    const asked = modeSwitches;
     let next = null;
     try {
         next = await setKeyboardHangul(target);
@@ -742,20 +919,16 @@ export async function switchHangulMode(on?: boolean) {
     catch {
         /* the mode stays as it was */
     }
-    if (hangulTarget !== target) return;  // a newer switch took over
+    // A newer switch took over: told by its number, as one before it may have asked for
+    // the same, and its answer is not the last one's.
+    if (modeSwitches !== asked) return;
     hangulTarget = null;
     modeSwitches += 1;
     if (next && newerMode(next)) {
         lastHangulMode = next.hangul;  // asked for here, so no layout to follow
         setKeyboardMode(next);
     }
-    const letters = heldLetters;
-    heldLetters = [];
-    // A keyboard closed meanwhile, or now on a text field of Steam's own: its letters
-    // were for the game, and would come out somewhere else.
-    const wanted = stillTyping(letters, (keyboard) => keyboardShown(keyboard) && typingIntoGame(keyboard));
-    for (const { keyboard, letter, shift } of wanted) sendLetter(keyboard, letter, shift);
-    releaseHeldKeys();
+    sendHeld(next?.hangul ?? target);
 }
 
 export let keyboardModeAskedAt = 0;

@@ -19,6 +19,7 @@ SELECTION_REQUEST = 30
 XA_ATOM = 4
 XA_STRING = 31
 PROP_MODE_REPLACE = 0
+PROPERTY_READ_WORDS = 4096  # 4-byte units asked for at a time
 COMPOUND_TEXT_STYLE = 1
 LC_CTYPE = 0
 TEXT_LOCALE = b"ko_KR.UTF-8"
@@ -154,6 +155,7 @@ class Connection:
     def __init__(self, client_window, server_window):
         self.client_window = client_window
         self.server_window = server_window
+        self.unread = {}  # property -> messages read with an earlier one, not yet due
 
 
 class XimServer:
@@ -380,25 +382,45 @@ class XimServer:
                 packet = raw[OFFSET_DATA:OFFSET_DATA + CM_DATA_SIZE]
             else:
                 length, prop = struct.unpack_from("<QQ", raw, OFFSET_DATA)
-                packet = self._read_property(window, prop, length)
+                packet = self._read_message(connection, prop, length)
             self._on_packet(connection, packet)
 
-    def _read_property(self, window, prop, length):
-        actual_type = ctypes.c_ulong()
-        actual_format = ctypes.c_int()
-        items = ctypes.c_ulong()
-        remaining = ctypes.c_ulong()
-        data = ctypes.POINTER(ctypes.c_ubyte)()
-        self._x.XGetWindowProperty(
-            self._display, window, prop, 0, (length + 3) // 4 + 1, 1, 0,
-            ctypes.byref(actual_type), ctypes.byref(actual_format), ctypes.byref(items),
-            ctypes.byref(remaining), ctypes.byref(data),
-        )
-        if not data:
-            return b""
-        packet = ctypes.string_at(data, min(items.value, length))
-        self._x.XFree(data)
-        return packet
+    def _read_message(self, connection, prop, length):
+        """The next message a client left in a property, length bytes long.
+
+        Xlib goes round a few properties and adds each message to the end of one. If
+        this falls behind, several wait in one property, each with its own event. The
+        property is always emptied, and the rest kept for their events: whatever is
+        left in it would stay ahead of every later message there, so an old key would
+        come back in place of each new one."""
+        unread = connection.unread.pop(prop, b"")
+        if len(unread) < length:
+            unread += self._take_property(connection.server_window, prop)
+        if len(unread) > length:
+            connection.unread[prop] = unread[length:]
+        return unread[:length]
+
+    def _take_property(self, window, prop):
+        """All of a property's bytes; the X server deletes it once read to the end."""
+        taken = b""
+        while True:
+            actual_type = ctypes.c_ulong()
+            actual_format = ctypes.c_int()
+            items = ctypes.c_ulong()
+            remaining = ctypes.c_ulong()
+            data = ctypes.POINTER(ctypes.c_ubyte)()
+            self._x.XGetWindowProperty(
+                self._display, window, prop, len(taken) // 4, PROPERTY_READ_WORDS, 1, 0,
+                ctypes.byref(actual_type), ctypes.byref(actual_format), ctypes.byref(items),
+                ctypes.byref(remaining), ctypes.byref(data),
+            )
+            if not data:
+                return taken
+            part = ctypes.string_at(data, items.value)
+            self._x.XFree(data)
+            taken += part
+            if not part or not remaining.value:
+                return taken
 
     def _accept(self, client_window):
         server_window = self._new_window()

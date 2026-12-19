@@ -303,6 +303,510 @@ test("the globe key pressed again while the layout switches goes back the other 
     delete api.answers.set_keyboard_hangul;
 });
 
+// Steam's layouts by its numbers, in the order its globe key goes through them.
+const LAYOUTS = [[0, "qwerty"], [27, "dvorak"], [12, "japanese"], [13, "korean"], [18, "russian"]]
+    .map(([layout, name]) => ({ layout, name }));
+
+// Steam's keyboard settings: one object, which src/ keeps once found.
+let layoutSettings = null;
+
+// A keyboard open on the game with these layouts chosen, its class patched as Steam's:
+// the globe key tells it of the next one by setState, which shows `showAfter` ms later.
+// `press` is a globe key, `type` another; what reaches the game is in `typed`, a
+// letter for Hangul as it went out, a key left to Steam with the layout it was typed on.
+// `steam.tells` off, it changes the layout some other way; `steam.takes` off, not at all.
+async function cyclingKeyboard(t, { chosen, current = "qwerty", hangul = false, showAfter = 0, answerAfter = 10, fields = {}, tells = true }) {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const { findModule } = globalThis.DFL;
+    layoutSettings = chosen && { selectedLayouts: chosen, currentLayout: LAYOUTS.find(({ name }) => name === current).layout };
+    globalThis.DFL.findModule = (filter) => filter({ store: { GetKeyboardLayoutSettings: () => layoutSettings } });
+    internals.keyboardLayouts();  // found once, and kept
+    const switched = [];
+    const typed = [];
+    let daemon = hangul;
+    api.answers.set_keyboard_hangul = (on) => new Promise((resolve) => {
+        switched.push(on);
+        setTimeout(() => {
+            daemon = on;
+            resolve(mode({ ...fields, hangul: on }));
+        }, answerAfter);
+    });
+    let at = current;
+    let globes = 0;
+    class Component {
+        setState(update) {
+            const commit = () => { this.state = { ...this.state, ...(typeof update === "function" ? update(this.state) : update) }; };
+            if (update?.standardLayout && showAfter) setTimeout(commit, showAfter);
+            else commit();
+        }
+    }
+    class Keyboard extends Component {
+        TypeKeyInternal(key) {
+            if (key.strKey !== keyboard.GLOBE_KEY) {
+                // As Steam's: through IBus where it has a context, with whatever engine is on.
+                const by = this.context ? `steam ${this.context.engine}` : daemon ? "hangul" : "plain";
+                typed.push(`${key.strKey}:${this.state.standardLayout.name}:${by}`);
+                return;
+            }
+            globes += 1;
+            if (!this.takes) return;
+            const ring = LAYOUTS.filter(({ layout }) => !chosen?.length || chosen.includes(layout));
+            const next = ring[(ring.findIndex(({ name }) => name === at) + 1) % ring.length];
+            at = next.name;
+            if (this.tells) this.setState({ standardLayout: next, bShowLayoutName: true });
+            else setTimeout(() => { this.state = { ...this.state, standardLayout: next }; }, showAfter);
+        }
+    }
+    const steam = Object.assign(new Keyboard(), steamKeyboard(), { tells, takes: true });
+    steam.manager.HandleVirtualKeyDown = (letter) => typed.push(`${letter}:${daemon ? "hangul" : "plain"}`);
+    steam.state.standardLayout = LAYOUTS.find(({ name }) => name === current);
+    const flush = async () => {
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));  // setTimeout is the mock's
+    };
+    const wait = async (ms) => {
+        for (let left = ms; left > 0; left -= 5) {
+            t.mock.timers.tick(5);
+            await flush();
+        }
+    };
+    keyboard.switchHangulMode(false);  // done with any switch left on its way
+    await wait(2 * answerAfter);
+    daemon = hangul;
+    keyboard.keyboardModeTold(mode({ ...fields, hangul }));
+    keyboard.updateKeyboards();  // none open
+    keyboard.patchKeyboardClass(steam);
+    keyboard.keyboards.add(steam);
+    keyboard.updateKeyboards();  // it opens
+    await wait(600);
+    switched.length = 0;
+    globes = 0;
+    return {
+        steam, switched, typed, wait,
+        globes: () => globes,
+        shows: () => steam.state.standardLayout.name,
+        press: () => steam.TypeKeyInternal({ strKey: keyboard.GLOBE_KEY }),
+        type: (strKey, strKeycode) => steam.TypeKeyInternal({ strKey, strKeycode }),
+        // A physical Hangul key, or the panel's card: the backend tells of the mode.
+        hangulKey: () => {
+            daemon = !daemon;
+            keyboard.keyboardModeTold(mode({ ...fields, hangul: daemon }));
+        },
+        open: async (shown) => {
+            steam.manager.IsShowingVirtualKeyboard.Value = shown;
+            keyboard.updateKeyboards();
+            await wait(600);
+        },
+        done: async () => {
+            steam.manager.IsShowingVirtualKeyboard.Value = false;
+            keyboard.updateKeyboards();
+            await wait(600);
+            keyboard.keyboards.delete(steam);
+            keyboard.unpatchKeyboardClasses();
+            layoutSettings = null;  // not read in the tests after
+            globalThis.DFL.findModule = findModule;
+            delete api.answers.set_keyboard_hangul;
+            keyboard.keyboardModeTold(mode({}));
+            t.mock.timers.reset();  // for another keyboard in the same test
+        },
+    };
+}
+
+test("with the Korean layout and two others the globe key goes one on at each press, the mode with what shows", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18] });
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+        at.press();
+        await at.wait(600);
+        seen.push([at.shows(), keyboard.keyboardMode.hangul]);
+    }
+    assert.deepEqual(seen, [["korean", true], ["russian", false], ["qwerty", false], ["korean", true]]);
+    assert.equal(at.globes(), 4);
+    assert.deepEqual(at.switched, [true, false, true]);  // none between two that are not Korean
+    await at.done();
+});
+
+test("pressed quickly, the globe key counts each time, and the mode ends as the layout does", async (t) => {
+    for (const showAfter of [0, 40]) {
+        const at = await cyclingKeyboard(t, { chosen: [0, 13, 18], showAfter });
+        for (const [presses, layout, hangul] of [[2, "russian", false], [2, "korean", true], [3, "korean", true], [1, "russian", false]]) {
+            for (let i = 0; i < presses; i++) at.press();
+            await at.wait(600);
+            assert.equal(at.shows(), layout, `${presses} presses, shown after ${showAfter}`);
+            assert.equal(keyboard.keyboardMode.hangul, hangul);
+        }
+        assert.equal(at.globes(), 8);
+        await at.done();
+    }
+});
+
+test("what is typed right after the globe key waits for the mode of the layout it goes to", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18], answerAfter: 60 });
+    at.press();  // to Korean: the daemon has not taken it yet
+    at.type("ㄱ", "19");
+    at.type("ㅏ", "37");
+    assert.deepEqual(at.typed, []);
+    await at.wait(600);
+    assert.deepEqual(at.typed, ["r:hangul", "k:hangul"]);
+    at.typed.length = 0;
+    at.press();  // to Russian: typed as it shows, once nothing composes it
+    at.type("ф", "30");
+    assert.deepEqual(at.typed, []);
+    await at.wait(600);
+    assert.deepEqual(at.typed, ["ф:russian:plain"]);
+    await at.done();
+});
+
+test("a look between the change being told and its showing does not turn the mode back", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18], showAfter: 60, answerAfter: 5 });
+    at.press();
+    await at.wait(20);  // the mode's answer, which looks at the keyboards, has come
+    assert.equal(at.shows(), "qwerty");
+    keyboard.updateKeyboards();
+    await at.wait(600);
+    assert.equal(at.shows(), "korean");
+    assert.deepEqual(at.switched, [true]);
+    await at.done();
+});
+
+test("with three layouts the Hangul key goes between the Korean and the English one, past the others", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18], current: "russian" });
+    assert.equal(at.shows(), "russian");  // opened on it in English: left so
+    at.hangulKey();
+    await at.wait(600);
+    assert.equal(at.shows(), "korean");
+    at.hangulKey();
+    await at.wait(600);
+    assert.equal(at.shows(), "qwerty");
+    assert.equal(keyboard.keyboardMode.hangul, false);
+    assert.deepEqual(at.switched, []);  // the mode was changed already
+    await at.done();
+});
+
+test("out of Hangul the Hangul key goes to the English layout typed on last, or with none to the next", async (t) => {
+    const two = await cyclingKeyboard(t, { chosen: [0, 27, 13], current: "dvorak" });
+    two.type("a", "30");
+    two.hangulKey();
+    await two.wait(600);
+    two.hangulKey();
+    await two.wait(600);
+    assert.equal(two.shows(), "dvorak");
+    await two.done();
+    const none = await cyclingKeyboard(t, { chosen: [12, 13, 18], current: "korean", hangul: true });
+    none.hangulKey();
+    await none.wait(600);
+    assert.equal(none.shows(), "russian");
+    await none.done();
+});
+
+test("the globe key during a Hangul key's switch ends it, and goes one on", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 12, 13, 18], current: "russian", showAfter: 20 });
+    at.hangulKey();  // russian, qwerty, japanese, korean
+    await at.wait(25);
+    assert.equal(at.shows(), "qwerty");
+    at.press();
+    await at.wait(600);
+    assert.equal(at.shows(), "japanese");  // not on to the Korean one
+    assert.equal(keyboard.keyboardState(at.steam).switching, false);
+    assert.equal(keyboard.keyboardMode.hangul, false);
+    await at.done();
+});
+
+test("closed and opened again, a keyboard with three layouts is on the mode's", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18], fields: { english_on_close: true } });
+    at.press();
+    await at.wait(600);
+    await at.open(false);
+    assert.equal(keyboard.keyboardMode.hangul, false);
+    await at.open(true);
+    assert.equal(at.shows(), "korean");
+    assert.equal(keyboard.keyboardMode.hangul, true);
+    at.press();
+    await at.wait(600);
+    await at.open(false);
+    await at.open(true);
+    assert.equal(at.shows(), "russian");
+    assert.equal(keyboard.keyboardMode.hangul, false);
+    await at.done();
+});
+
+test("with two layouts of which one is not English, ones that cannot be read, or in Remote Play, the globe key is Hangul and English alone", async (t) => {
+    for (const [chosen, fields, cycles] of [[[13, 18], {}, false], [null, {}, false], [[0, 13], { remote: true }, false], [[0, 13, 18], { remote: true }, false], [[0, 13], {}, true], [[], {}, true], [[0, 12, 18], {}, false]]) {
+        const at = await cyclingKeyboard(t, { chosen, fields, current: chosen?.includes(0) === false && chosen.length ? "russian" : "qwerty" });
+        assert.equal(keyboard.cycledLayouts(at.steam) !== null, cycles, JSON.stringify([chosen, fields]));
+        if (!cycles && !fields.remote && chosen?.length === 2) {
+            at.press();
+            at.press();  // before it looks: there and back, with no switch asked for
+            await at.wait(600);
+            assert.deepEqual([at.shows(), at.switched], ["russian", []]);
+        }
+        await at.done();
+    }
+});
+
+test("with the Korean and an English layout the mode goes with the layout Steam tells of", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13], showAfter: 40 });
+    assert.deepEqual(keyboard.cycledLayouts(at.steam), [0, 13]);
+    for (const [layout, hangul] of [["korean", true], ["qwerty", false]]) {
+        at.press();
+        assert.equal(keyboard.hangulTarget, hangul);  // before it shows
+        await at.wait(600);
+        assert.equal(at.shows(), layout);
+        assert.equal(keyboard.keyboardMode.hangul, hangul);
+    }
+    for (let i = 0; i < 5; i++) at.press();
+    await at.wait(600);
+    assert.deepEqual([at.shows(), keyboard.keyboardMode.hangul, at.globes()], ["korean", true, 7]);
+    at.hangulKey();
+    await at.wait(600);
+    assert.equal(at.shows(), "qwerty");
+    assert.equal(keyboard.globeFallback, false);
+    await at.done();
+});
+
+// What the fallback says in Steam's console, kept out of the tests' output.
+function warnings(t) {
+    const said = t.mock.method(console, "warn", () => {});
+    return () => said.mock.callCount();
+}
+
+test("a layout changed with Steam not telling of it is followed as it shows, with two as with three", async (t) => {
+    const told = warnings(t);
+    let times = 0;
+    for (const showAfter of [0, 40, 100]) {
+        for (const [chosen, round] of [
+            [[0, 13], [["korean", true], ["qwerty", false], ["korean", true]]],
+            [[0, 13, 18], [["korean", true], ["russian", false], ["qwerty", false], ["korean", true]]],
+        ]) {
+            const at = await cyclingKeyboard(t, { chosen, showAfter, tells: false });
+            for (const [layout, hangul] of round) {
+                at.press();
+                await at.wait(showAfter + 60);  // sooner than the 500 ms look
+                assert.deepEqual([at.shows(), keyboard.keyboardMode.hangul], [layout, hangul], `${chosen}, shown after ${showAfter}`);
+                assert.equal(keyboard.globeFallback, true);
+            }
+            assert.equal(at.globes(), round.length);
+            assert.equal(keyboard.cycledLayouts(at.steam) === null, chosen.length === 2);  // as before the layouts were gone through
+            assert.equal(told(), times += 1);  // said once
+            at.hangulKey();
+            await at.wait(600);
+            assert.equal(at.shows() === "korean", keyboard.keyboardMode.hangul);
+            await at.done();
+            assert.equal(keyboard.globeFallback, false);  // anew as the plugin is loaded again
+        }
+    }
+});
+
+test("with Steam not telling, quick presses end in the mode of the layout that shows", async (t) => {
+    warnings(t);
+    for (const chosen of [[0, 13], [0, 13, 18]]) {
+        for (const showAfter of [0, 40]) {
+            const at = await cyclingKeyboard(t, { chosen, showAfter, tells: false });
+            for (const presses of [2, 3, 1, 4, 5]) {
+                for (let i = 0; i < presses; i++) {
+                    at.press();
+                    await at.wait(10);
+                }
+                await at.wait(600);
+                assert.equal(keyboard.keyboardMode.hangul, at.shows() === "korean", `${chosen}, ${presses} presses, shown after ${showAfter}`);
+            }
+            await at.done();
+        }
+    }
+});
+
+test("typed as soon as a layout not told of shows, a letter waits for its mode", async (t) => {
+    warnings(t);
+    for (const chosen of [[0, 13], [0, 13, 18]]) {
+        const at = await cyclingKeyboard(t, { chosen, tells: false, answerAfter: 60 });
+        at.press();
+        await at.wait(5);  // it shows, before the next look
+        assert.equal(at.shows(), "korean");
+        at.type("ㄱ", "19");
+        assert.deepEqual(at.typed, []);
+        await at.wait(600);
+        assert.deepEqual(at.typed, ["r:hangul"]);
+        await at.done();
+    }
+});
+
+test("a globe key that changes no layout is not taken for one Steam did not tell of", async (t) => {
+    const told = warnings(t);
+    for (const chosen of [[0, 13], [0, 13, 18]]) {
+        const at = await cyclingKeyboard(t, { chosen });
+        at.steam.takes = false;
+        at.press();
+        await at.wait(600);
+        assert.deepEqual([at.shows(), keyboard.keyboardMode.hangul, keyboard.globeFallback], ["qwerty", false, false]);
+        at.steam.takes = true;
+        at.press();
+        await at.wait(600);
+        assert.deepEqual([at.shows(), keyboard.keyboardMode.hangul, keyboard.globeFallback], ["korean", true, false]);
+        await at.done();
+    }
+    assert.equal(told(), 0);
+});
+
+test("a keyboard closed right after the globe key is looked at no more", async (t) => {
+    const told = warnings(t);
+    const at = await cyclingKeyboard(t, { chosen: [0, 13], showAfter: 60, tells: false });
+    at.press();
+    at.steam.manager.IsShowingVirtualKeyboard.Value = false;
+    await at.wait(200);
+    assert.equal(keyboard.globeFallback, false);
+    assert.equal(told(), 0);
+    assert.deepEqual(at.switched, []);
+    await at.done();
+});
+
+// The backend's answers one by one, in the order the test gives them.
+function answeredByHand() {
+    const asks = [];
+    api.answers.set_keyboard_hangul = (on) => new Promise((resolve) => {
+        asks.push({ on, answer: () => resolve(mode({ hangul: on })) });
+    });
+    return asks;
+}
+
+test("Steam's Hangul engine left on under an English layout does not get what is typed into the game", async (t) => {
+    for (const chosen of [[0, 13], [0, 13, 18]]) {
+        const at = await cyclingKeyboard(t, { chosen });
+        const context = at.steam.context = { engine: "hangul" };
+        at.type("r", "19");
+        assert.equal(at.steam.context, context);  // only for the key
+        assert.deepEqual(at.typed, ["r:qwerty:plain"]);
+        // In a text field of Steam's own, Steam's as it is.
+        at.steam.manager.m_ActiveElementProps = { strEnterKeyLabel: "" };
+        at.type("r", "19");
+        assert.deepEqual(at.typed.splice(1), ["r:qwerty:steam hangul"]);
+        at.steam.manager.m_ActiveElementProps = {};
+        await at.done();
+    }
+});
+
+test("a layout with an engine of its own still types through it, and one without does not", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 12, 13, 18], current: "russian" });
+    at.steam.context = { engine: "anthy" };
+    at.type("ф", "30");
+    at.press();
+    await at.wait(100);
+    at.press();
+    await at.wait(100);
+    assert.equal(at.shows(), "japanese");
+    at.type("a", "30");
+    assert.deepEqual(at.typed, ["ф:russian:plain", "a:japanese:steam anthy"]);
+    await at.done();
+});
+
+test("a key held while switching to English goes as the layout it was typed on does, the context put back if it fails", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13], current: "korean", hangul: true, answerAfter: 60 });
+    const context = at.steam.context = { engine: "hangul" };
+    at.press();
+    await at.wait(40);
+    at.type("r", "19");
+    assert.deepEqual(at.typed, []);
+    await at.wait(100);
+    assert.deepEqual(at.typed, ["r:qwerty:plain"]);
+    const failing = { TypeKeyInternal() { assert.equal(this.context, null); throw new Error("no"); } };
+    assert.throws(() => keyboard.typeAsShown(at.steam, failing, { strKey: "r" }), /no/);
+    assert.equal(at.steam.context, context);
+    await at.done();
+});
+
+test("pressed on before Hangul is answered for, what is typed waits for English all the same", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18] });
+    const asks = answeredByHand();
+    at.press();
+    at.press();  // Hangul may have come on meanwhile: its answer is not taken any more
+    at.type("ф", "30");
+    assert.deepEqual(asks.map(({ on }) => on), [true, false]);
+    assert.deepEqual(at.typed, []);
+    asks[0].answer();
+    await at.wait(50);
+    assert.deepEqual(at.typed, []);
+    asks[1].answer();
+    await at.wait(50);
+    assert.deepEqual(at.typed, ["ф:russian:plain"]);
+    await at.done();
+});
+
+test("an answer to an earlier switch the same way is not taken as the last one's", async (t) => {
+    const at = await cyclingKeyboard(t, { chosen: [0, 13, 18] });
+    const asks = answeredByHand();
+    for (let i = 0; i < 4; i++) at.press();  // Korean, Russian, English, Korean
+    at.type("ㄱ", "19");
+    assert.deepEqual(asks.map(({ on }) => on), [true, false, true]);
+    asks[0].answer();
+    asks[1].answer();
+    await at.wait(50);
+    assert.equal(keyboard.hangulTarget, true);
+    assert.deepEqual(at.typed, []);
+    asks[2].answer();
+    await at.wait(50);
+    assert.equal(keyboard.hangulTarget, null);
+    assert.equal(at.typed.length, 1);
+    await at.done();
+});
+
+// Two layouts: the Korean and an English one, gone through as Steam tells of them, and
+// the Korean and another, between which a switch looks until the layout shows.
+const TWO_LAYOUTS = [[[0, 13], "qwerty"], [[13, 18], "russian"]];
+
+test("with two layouts, back to Korean before the other is answered for, a letter waits for Hangul", async (t) => {
+    for (const [chosen] of TWO_LAYOUTS) {
+        const at = await cyclingKeyboard(t, { chosen, current: "korean", hangul: true });
+        const asks = answeredByHand();
+        at.press();
+        await at.wait(40);  // seen to have left Korean
+        at.press();
+        at.type("ㄱ", "19");  // on the Korean layout, which a switch has yet to see
+        asks[0].answer();
+        await at.wait(50);
+        assert.deepEqual(asks.map(({ on }) => on), [false, true]);
+        assert.deepEqual(at.typed, []);
+        asks[1].answer();
+        await at.wait(50);
+        assert.deepEqual(at.typed.map((typed) => typed.split(":")[0]), ["r"]);  // as a letter, not Steam's own Hangul
+        await at.done();
+    }
+});
+
+test("with two layouts, there and back while leaving Hangul is asked for, a key still waits for the last answer", async (t) => {
+    for (const [chosen, other] of TWO_LAYOUTS) {
+        const at = await cyclingKeyboard(t, { chosen, current: "korean", hangul: true });
+        const asks = answeredByHand();
+        at.press();
+        await at.wait(40);
+        at.type("r", "19");
+        at.press();
+        at.press();
+        await at.wait(100);
+        assert.equal(at.shows(), other);
+        // Told of each layout, the mode is asked for with each.
+        assert.deepEqual(asks.map(({ on }) => on), chosen.includes(0) ? [false, true, false] : [false]);
+        for (const { answer } of asks) {
+            assert.deepEqual(at.typed, []);
+            answer();
+            await at.wait(50);
+        }
+        assert.deepEqual(at.typed.map((typed) => typed.split(":").slice(0, 2)), [["r", other]]);
+        await at.done();
+    }
+});
+
+test("a letter typed on the way to Korean does not stay behind when pressed back at once", async (t) => {
+    for (const [chosen, other] of TWO_LAYOUTS) {
+        const at = await cyclingKeyboard(t, { chosen, current: other });
+        at.press();
+        at.type("ㄱ", "19");
+        at.press();
+        await at.wait(600);
+        assert.equal(at.shows(), other);
+        assert.deepEqual(at.typed, ["r:plain"]);
+        assert.equal(keyboard.heldLetters.length + keyboard.heldKeys.length, 0);
+        await at.done();
+    }
+});
+
 test("a keyboard opening is matched to the mode as soon as it shows, not at the next look", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const flush = () => new Promise((resolve) => setImmediate(resolve));
